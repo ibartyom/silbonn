@@ -1867,17 +1867,42 @@ export class Game implements GameApi {
         }
       }
     }
-    // suppression of the player
-    if (shooter !== this.player && this.player.alive) {
-      _b.set(this.player.pos.x, this.player.groundY + 1.4, this.player.pos.z).sub(o);
-      const tp = _b.dot(d);
-      if (tp > 0 && tp < bestT + 1) {
-        const dd = _c.copy(_b).addScaledVector(d, -tp).length();
-        if (dd < 1.6 && hitActor !== this.player) {
-          this.ps.trauma = Math.min(1, this.ps.trauma + 0.12);
-          this.ps.suppress = 1;
+    /*
+     * Suppression.
+     *
+     * A round that passes close to a body pins it down whether or not it hits:
+     * it cracks past the ear, chips the wall behind, and the target's aim and
+     * courage suffer for a moment. This used to be wired for the player only,
+     * so a squad hosing down a criminal's doorway had no effect on him at all.
+     * Every actor is now tested against the shot line (nearest approach within
+     * 1.6 m of the chest, in front of the muzzle, and the round did not hit
+     * that body anyway), which is what makes suppressive fire a real tactic.
+     */
+    for (const a of this.actors) {
+      if (a === shooter || !a.alive || !a.active) continue;
+      if (a === this.player) {
+        _b.set(a.pos.x, a.groundY + 1.4, a.pos.z).sub(o);
+        const tp = _b.dot(d);
+        if (tp > 0 && tp < bestT + 1) {
+          const dd = _c.copy(_b).addScaledVector(d, -tp).length();
+          if (dd < 1.6 && hitActor !== a) {
+            this.ps.trauma = Math.min(1, this.ps.trauma + 0.12);
+            this.ps.suppress = 1;
+          }
         }
+        continue;
       }
+      if (hitActor === a) continue;
+      _b.set(a.pos.x, a.groundY + 1.25, a.pos.z).sub(o);
+      const tp = _b.dot(d);
+      if (tp <= 0 || tp > bestT + 1) continue;
+      const dd = _c.copy(_b).addScaledVector(d, -tp).length();
+      if (dd > 1.7) continue;
+      // near misses stack: a burst pins harder than a single round
+      a.suppress = Math.min(1.2, (a.suppress ?? 0) + 0.4);
+      a.suppressT = 1.1;
+      a.flinchT = Math.max(a.flinchT, 0.22);
+      a.morale = Math.max(0, a.morale - 1.6);
     }
     const pt = V().copy(o).addScaledVector(d, bestT);
     if (hitGlass) {

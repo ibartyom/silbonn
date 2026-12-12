@@ -521,6 +521,14 @@ export class AI {
     a.reactT -= dt;
     a.alertT = Math.max(0, a.alertT - dt);
     a.flinchT = Math.max(0, a.flinchT - dt);
+    /*
+     * Suppression decays after the last near miss. It is read by the combat
+     * code below (extra spread, crouch, hesitation) and by `crim` for the
+     * "pinned" reaction - this is the channel that makes a squad's suppressive
+     * fire change what the criminal across the corridor does.
+     */
+    a.suppressT = Math.max(0, a.suppressT - dt);
+    if (a.suppressT <= 0) a.suppress = Math.max(0, a.suppress - dt * 2.2);
     const t = a.target;
     const live = t && t.active && g.time - a.lastSeenT < 0.45;
 
@@ -542,6 +550,13 @@ export class AI {
         break;
       }
       case 'fight':
+        /*
+         * Under fire the criminal first tries to survive: suppression pins him
+         * into cover for the tick, and only then does he return fire. A pinned
+         * man still shoots (that is what makes the fight readable) but he stops
+         * walking into the open.
+         */
+        this.pinned(a, dt);
         if (t) this.engage(a, t, dt);
         else this.setState(a, 'patrol');
         break;
@@ -794,6 +809,28 @@ export class AI {
     }
   }
 
+  /**
+   * Pinned reaction: under heavy suppression a criminal keeps his head down.
+   * Returns true when the caller should stop advancing this tick. Braver
+   * archetypes break out sooner, cowards stay down until the fire lifts.
+   */
+  private pinned(a: Actor, dt: number): boolean {
+    if (a.suppress < 0.35) return false;
+    const hold = a.archetype === 'coward' ? 0.85 : a.archetype === 'fighter' ? 0.45 : 0.65;
+    a.crouchGoal = Math.max(a.crouchGoal, hold);
+    a.intent.crouch = Math.max(a.intent.crouch, hold);
+    a.intent.hunch = Math.max(a.intent.hunch, hold * 0.8);
+    if (Math.random() < dt * (a.suppress > 0.8 ? 0.9 : 0.35) && a.state === 'fight') {
+      // snap to cover if there is any within a couple of metres
+      const c = this.findCover(a, a.lastSeenPos);
+      if (c) {
+        a.coverPos = c;
+        a.coverLayer = a.layer;
+      }
+    }
+    return true;
+  }
+
   private shoot(a: Actor, t: Actor, d: number, canShoot: boolean, dt: number) {
     const g = this.g;
     const w = a.weapon;
@@ -807,7 +844,14 @@ export class AI {
     const diff = g.difficulty;
     const shockSpread = (a.shock > 0 ? 2.4 : 0) + (a.armHit ? 3.6 : 0) + (a.hidden ? 2 : 0);
     const archSpread = a.archetype === 'unstable' ? 1.3 : a.archetype === 'coward' ? 1.6 : 0;
-    const spread = [3.8, 2.6, 1.7][diff] + d * 0.085 + shockSpread + archSpread;
+    /*
+     * Being shot at ruins accuracy: every near miss adds to `suppress`, and a
+     * pinned shooter sprays high and wide. This is what makes the squad's
+     * suppressive fire worth the ammunition - without it a criminal under fire
+     * aimed exactly as well as one in a quiet room.
+     */
+    const pinSpread = Math.min(4.5, a.suppress * 3.6);
+    const spread = [3.8, 2.6, 1.7][diff] + d * 0.085 + shockSpread + archSpread + pinSpread;
     this.chest(t, _c);
     g.fire(a, _c, spread);
     const base = [0.95, 0.66, 0.44][diff];
@@ -1156,9 +1200,36 @@ export class AI {
         return;
       }
       if (a.reactT <= 0 && w.cd <= 0 && w.ammo > 0) {
-        this.chest(t, _c);
-        g.fire(a, _c, 1.1 + d * 0.06);
-        w.cd = 0.16 + Math.random() * 0.14;
+        /*
+         * Suppressive fire. When the suspect has ducked out of sight the round
+         * is not aimed at where he *is* - he is not there - but at the last
+         * sighting / cover edge, with a wide spread, at a faster cadence. The
+         * point is the noise and the rounds cracking past: the criminal's
+         * `flinch`/morale path reads `lastShotT` and takes the hit, and a
+         * teammate flanks while the muzzle stays busy. Only once every other
+         * shooter is busy (or there is nobody else) does a soldier suppress, so
+         * the whole fire team never empties magazines into a wall.
+         */
+        const seen = g.los(this.eye(a, _e), this.chest(t, _c));
+        const others = g.actors.filter((o2) => o2 !== a && o2.faction === 'kbr' && o2.alive && o2.active && o2.target === t && g.time - o2.lastShotT < 1.2).length;
+        const suppress = !seen && d < 24 && (others === 0 || Math.random() < 0.45);
+        if (suppress) {
+          /*
+           * Aim at the cover edge, not through the wall: step back along the
+           * line to the suspect until the point is in the open, then add the
+           * spread. That keeps the rounds believable (they strike the doorway
+           * frame, the sill, the corner) instead of passing through geometry.
+           */
+          const px = a.pos.x + (t.pos.x - a.pos.x) * 0.62;
+          const pz = a.pos.z + (t.pos.z - a.pos.z) * 0.62;
+          _c.set(px, a.groundY + 1.15 + (Math.random() - 0.5) * 0.5, pz);
+          g.fire(a, _c, 3.4 + d * 0.12);
+          w.cd = 0.13 + Math.random() * 0.1;
+        } else {
+          this.chest(t, _c);
+          g.fire(a, _c, 1.1 + d * 0.06);
+          w.cd = 0.16 + Math.random() * 0.14;
+        }
       }
       return;
     }

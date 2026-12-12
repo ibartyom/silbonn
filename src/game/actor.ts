@@ -113,6 +113,13 @@ export class Actor {
   order: Order = { type: 'follow', wpI: 0, holdYaw: 0, holdPos: new THREE.Vector3(), layer: 0, stair: -1 };
   cuffT = 0;
   cuffTarget: Actor | null = null;
+  /**
+   * Suppression: rounds cracking past the body. `suppress` is the accumulated
+   * hit (decays over `suppressT`), used for aim shake and to make a pinned
+   * criminal keep his head down instead of walking into the open.
+   */
+  suppress = 0;
+  suppressT = 0;
   /** field-agent duty: the hostage he is currently leading out of the building */
   ward: Actor | null = null;
   /** set once the agent has waved this hostage toward the exit */
