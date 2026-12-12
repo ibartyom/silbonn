@@ -57,6 +57,10 @@ export interface Box {
   maxZ: number;
   kind: 'wall' | 'prop' | 'vehicle' | 'barrier';
   cover: boolean;
+  /** walk colliders approximate stair ramps: they stop bullets but never block feet */
+  walk?: boolean;
+  /** glass: blocks bullets only, never sight lines, nav or bodies */
+  pane?: boolean;
 }
 
 export function rayBox(ox: number, oy: number, oz: number, dx: number, dy: number, dz: number, b: Box, maxT: number): number {

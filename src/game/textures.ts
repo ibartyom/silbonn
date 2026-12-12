@@ -37,6 +37,20 @@ const sstep = (a: number, b: number, x: number) => {
   return t * t * (3 - 2 * t);
 };
 
+/*
+ * Procedural maps are pure functions of their parameters, so they are memoised
+ * across missions. Regenerating the 512² asphalt fbm every restart cost ~2 s
+ * of main-thread time; the cache removes that without touching the look.
+ */
+const texCache = new Map<string, unknown>();
+function memo<T>(key: string, make: () => T): T {
+  const hit = texCache.get(key);
+  if (hit) return hit as T;
+  const v = make();
+  texCache.set(key, v);
+  return v;
+}
+
 function canvas(w: number, h: number) {
   const c = document.createElement('canvas');
   c.width = w;
@@ -51,6 +65,9 @@ export interface SurfaceMaps {
 
 /** wet asphalt: dry patches rough ~0.85, puddles ~0.08-0.15 */
 export function makeAsphalt(size = 512, wetness = 0.55, base = [42, 44, 48]): SurfaceMaps {
+  return memo(`asphalt|${size}|${wetness}|${base.join(',')}`, () => makeAsphaltRaw(size, wetness, base));
+}
+function makeAsphaltRaw(size: number, wetness: number, base: number[]): SurfaceMaps {
   const c = canvas(size, size);
   const r = canvas(size, size);
   const cx = c.getContext('2d')!;
@@ -96,6 +113,9 @@ export function makeAsphalt(size = 512, wetness = 0.55, base = [42, 44, 48]): Su
 
 /** paving slabs */
 export function makePavement(size = 512): SurfaceMaps {
+  return memo(`pavement|${size}`, () => makePavementRaw(size));
+}
+function makePavementRaw(size: number): SurfaceMaps {
   const c = canvas(size, size);
   const r = canvas(size, size);
   const cx = c.getContext('2d')!;
@@ -138,6 +158,9 @@ export function makePavement(size = 512): SurfaceMaps {
 
 /** subtle plaster / concrete grain used on walls */
 export function makeGrain(base: number, size = 256, contrast = 0.25): THREE.CanvasTexture {
+  return memo(`grain|${base}|${size}|${contrast}`, () => makeGrainRaw(base, size, contrast));
+}
+function makeGrainRaw(base: number, size: number, contrast: number): THREE.CanvasTexture {
   const c = canvas(size, size);
   const cx = c.getContext('2d')!;
   const im = cx.createImageData(size, size);
@@ -166,6 +189,9 @@ export function makeGrain(base: number, size = 256, contrast = 0.25): THREE.Canv
 }
 
 export function makeBrick(size = 256): THREE.CanvasTexture {
+  return memo(`brick|${size}`, () => makeBrickRaw(size));
+}
+function makeBrickRaw(size: number): THREE.CanvasTexture {
   const c = canvas(size, size);
   const x = c.getContext('2d')!;
   x.fillStyle = '#4a3a34';
@@ -268,4 +294,79 @@ export function dotTexture(): THREE.CanvasTexture {
   x.arc(32, 32, 28, 0, Math.PI * 2);
   x.fill();
   return new THREE.CanvasTexture(c);
+}
+
+/** varnished plank floor */
+export function makeWood(size = 512): SurfaceMaps {
+  return memo(`wood|${size}`, () => makeWoodRaw(size));
+}
+function makeWoodRaw(size: number): SurfaceMaps {
+  const c = canvas(size, size);
+  const r = canvas(size, size);
+  const cx = c.getContext('2d')!;
+  const rx = r.getContext('2d')!;
+  const ci = cx.createImageData(size, size);
+  const ri = rx.createImageData(size, size);
+  const rows = 8;
+  const rh = size / rows;
+  for (let y = 0; y < size; y++) {
+    const row = Math.floor(y / rh);
+    for (let x = 0; x < size; x++) {
+      const plank = (Math.floor((x / (size / 4)) + row * 0.5) % 2 + 2) % 2;
+      const seed = 9 + row * 7 + plank * 3;
+      const grain = pnoise(x / 14, y / 190, 64, seed) * 0.5 + pnoise(x / 220, y / 24, 64, seed + 5) * 0.5;
+      const seam = x % (size / 4) < 2 ? 0.6 : 1;
+      const lum = (0.82 + grain * 0.42 + ph(row, Math.floor(x / (size / 4)), 4) * 0.14) * seam;
+      const i = (y * size + x) * 4;
+      ci.data[i] = 150 * lum;
+      ci.data[i + 1] = 108 * lum;
+      ci.data[i + 2] = 70 * lum;
+      ci.data[i + 3] = 255;
+      const rv = (0.42 + grain * 0.22) * 255;
+      ri.data[i] = ri.data[i + 1] = ri.data[i + 2] = rv;
+      ri.data[i + 3] = 255;
+    }
+  }
+  cx.putImageData(ci, 0, 0);
+  rx.putImageData(ri, 0, 0);
+  const map = new THREE.CanvasTexture(c);
+  const rough = new THREE.CanvasTexture(r);
+  for (const t of [map, rough]) {
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.anisotropy = 8;
+  }
+  map.colorSpace = THREE.SRGBColorSpace;
+  return { map, rough };
+}
+
+/** ceramic tiles for bathrooms / kitchens */
+export function makeTile(size = 512, tone = 0.82): THREE.CanvasTexture {
+  return memo(`tile|${size}|${tone}`, () => makeTileRaw(size, tone));
+}
+function makeTileRaw(size: number, tone: number): THREE.CanvasTexture {
+  const c = canvas(size, size);
+  const cx = c.getContext('2d')!;
+  const im = cx.createImageData(size, size);
+  const n = 6;
+  const cell = size / n;
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const gx = x % cell;
+      const gy = y % cell;
+      const grout = gx < 2 || gy < 2 ? 0.66 : 1;
+      const v = 0.9 + ph(Math.floor(x / cell), Math.floor(y / cell), 17) * 0.16 + pnoise(x / 40, y / 40, 32, 3) * 0.08;
+      const l = v * grout * tone * 255;
+      const i = (y * size + x) * 4;
+      im.data[i] = l;
+      im.data[i + 1] = l * 0.99;
+      im.data[i + 2] = l * 0.96;
+      im.data[i + 3] = 255;
+    }
+  }
+  cx.putImageData(im, 0, 0);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 8;
+  return t;
 }
