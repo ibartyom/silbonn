@@ -1,0 +1,156 @@
+@import "tailwindcss";
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: #000;
+  color: #d8dadc;
+  font-family: "Inter", "Helvetica Neue", "Segoe UI", Arial, sans-serif;
+  font-weight: 300;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  cursor: default;
+}
+
+.trk {
+  letter-spacing: 0.32em;
+  text-transform: uppercase;
+}
+.trk-s {
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+}
+
+@keyframes fadein {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes riseIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.fade-in {
+  animation: fadein 0.9s ease both;
+}
+.rise-in {
+  animation: riseIn 0.8s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+
+.menu-item {
+  position: relative;
+  padding: 10px 0 10px 0;
+  font-size: 13px;
+  color: rgba(216, 218, 220, 0.55);
+  transition: color 0.35s ease, padding-left 0.35s ease;
+  cursor: pointer;
+}
+.menu-item::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 0;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.8);
+  transition: width 0.35s ease;
+}
+.menu-item:hover {
+  color: #fff;
+  padding-left: 34px;
+}
+.menu-item:hover::before {
+  width: 22px;
+}
+
+.panel {
+  background: rgba(12, 14, 16, 0.72);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.hair {
+  height: 1px;
+  background: rgba(255, 255, 255, 0.09);
+}
+
+/* flat range slider */
+input[type="range"].rng {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 18px;
+  background: transparent;
+  outline: none;
+  cursor: pointer;
+}
+input[type="range"].rng::-webkit-slider-runnable-track {
+  height: 1px;
+  background: rgba(255, 255, 255, 0.22);
+}
+input[type="range"].rng::-moz-range-track {
+  height: 1px;
+  background: rgba(255, 255, 255, 0.22);
+}
+input[type="range"].rng::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 7px;
+  height: 13px;
+  margin-top: -6px;
+  background: #e6e7e8;
+  border: none;
+  border-radius: 0;
+}
+input[type="range"].rng::-moz-range-thumb {
+  width: 7px;
+  height: 13px;
+  background: #e6e7e8;
+  border: none;
+  border-radius: 0;
+}
+
+.opt {
+  font-size: 11px;
+  color: rgba(216, 218, 220, 0.4);
+  cursor: pointer;
+  padding: 4px 0;
+  border-bottom: 1px solid transparent;
+  transition: color 0.25s, border-color 0.25s;
+}
+.opt:hover {
+  color: rgba(255, 255, 255, 0.85);
+}
+.opt.on {
+  color: #fff;
+  border-bottom-color: rgba(255, 255, 255, 0.7);
+}
+
+.seg b {
+  font-weight: 600;
+  color: #fff;
+}
+
+.petal {
+  fill: rgba(14, 16, 18, 0.62);
+  stroke: rgba(255, 255, 255, 0.16);
+  stroke-width: 1;
+  transition: fill 0.2s, stroke 0.2s;
+}
+.petal.on {
+  fill: rgba(235, 236, 238, 0.2);
+  stroke: rgba(255, 255, 255, 0.75);
+}

@@ -1,0 +1,1429 @@
+import * as THREE from 'three';
+import { Engine } from './engine';
+import { World, type Entrance, type Room } from './world';
+import { Physics, Ragdoll } from './physics';
+import { Effects } from './effects';
+import { Actor, type GameApi, type Faction } from './actor';
+import { AI } from './ai';
+import { Rig, randomLook, type HitRegion } from './rig';
+import { WeaponInstance } from './weapons';
+import { ui, type Seg, type Settings, type Marker } from './store';
+import { Rng, clamp, damp, dampAngle, lerp, smooth, rayBox, raySeg, pushCircle } from './util';
+
+const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
+const RELOAD_T = 2.3;
+const CALLSIGNS = ['Альфа', 'Браво', 'Чарли', 'Дельта', 'Эхо'];
+
+type Interact = { type: 'talk' | 'order' | 'cuff'; actor: Actor; d: number };
+
+const _a = V();
+const _b = V();
+const _c = V();
+const _hit = { t: 0, dist: 0 };
+const _m4 = new THREE.Matrix4();
+
+export class Game implements GameApi {
+  engine: Engine;
+  world!: World;
+  phys!: Physics;
+  fx!: Effects;
+  ai: AI;
+  holder = new THREE.Group();
+  actors: Actor[] = [];
+  player!: Actor;
+  pw!: WeaponInstance;
+  rng = new Rng(1);
+  settings: Settings;
+  difficulty = 1;
+  time = 0;
+  timeScale = 1;
+  mode: 'menu' | 'intro' | 'play' | 'dialog' | 'dead' = 'menu';
+  paused = false;
+  noLock = false;
+  playerAimDir = V(0, 0, -1);
+  private raf = 0;
+  private last = performance.now();
+  private keys = new Set<string>();
+  private mdx = 0;
+  private mdy = 0;
+  private lmb = false;
+  private fireBuf = 0;
+  private rain!: THREE.LineSegments;
+  private rainPos!: Float32Array;
+  private camPos = V(0, 1.7, 0);
+  private camQuat = new THREE.Quaternion();
+  private cine = { blend: 0, pos: V(), quat: new THREE.Quaternion(), fov: 60 };
+  private intro = { t: 0 };
+  private subT = 0;
+  private hintT = 0;
+  private checkT = 0;
+  private ended = false;
+  private failT = -1;
+  private endT = -1;
+  private briefed = false;
+  private interact: Interact | null = null;
+  private stats = { shots: 0, hits: 0, crimKilled: 0, crimArrested: 0, hostKilled: 0, hostSaved: 0, agentsLost: 0, excess: 0, friendly: 0, start: 0 };
+  private nCrim = 0;
+  private nHost = 0;
+  private ps = {
+    yaw: 0,
+    pitch: 0,
+    drawn: 0,
+    wantDrawn: false,
+    aim: 0,
+    reloadT: -1,
+    magDropped: false,
+    down: false,
+    trauma: 0,
+    hitFlash: 0,
+    concuss: 0,
+    kickP: 0,
+    kickY: 0,
+    eDown: false,
+    eT: 0,
+    eTarget: null as Interact | null,
+    cuff: null as { target: Actor; t: number } | null,
+    wheelOpen: false,
+    wheelAgent: null as Actor | null,
+    wheelX: 0,
+    wheelY: 0,
+    wheelSel: -1,
+    wheelItems: [] as string[],
+    stepT: 0,
+    deadT: 0,
+    deadOffQ: new THREE.Quaternion(),
+    deadOffP: V(),
+    suppress: 0,
+    sway: 0,
+  };
+
+  constructor(public canvas: HTMLCanvasElement) {
+    this.settings = ui.get().settings;
+    this.engine = new Engine(canvas, this.settings);
+    this.ai = new AI(this);
+    this.buildRain();
+    this.bind();
+    this.loadMission((Math.random() * 1e9) | 0);
+    this.mode = 'menu';
+    this.raf = requestAnimationFrame(this.loop);
+  }
+
+  // =============== lifecycle ===============
+  dispose() {
+    cancelAnimationFrame(this.raf);
+    this.unbind();
+    this.engine.dispose();
+  }
+
+  private buildRain() {
+    const N = 1400;
+    this.rainPos = new Float32Array(N * 6);
+    for (let i = 0; i < N; i++) {
+      const x = (Math.random() - 0.5) * 50;
+      const y = Math.random() * 22;
+      const z = (Math.random() - 0.5) * 50;
+      this.rainPos.set([x, y, z, x - 0.05, y + 0.7, z + 0.02], i * 6);
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(this.rainPos, 3));
+    this.rain = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0xc8d2e0, transparent: true, opacity: 0.32, fog: false }));
+    this.rain.frustumCulled = false;
+    this.engine.scene.add(this.rain);
+  }
+
+  private disposeMission() {
+    if (this.world) {
+      this.world.dispose();
+      this.holder.removeFromParent();
+      this.fx.dispose();
+      for (const a of this.actors) a.weapon?.model.group.removeFromParent();
+      this.pw?.model.group.removeFromParent();
+    }
+  }
+
+  loadMission(seed: number) {
+    this.disposeMission();
+    this.settings = ui.get().settings;
+    this.engine.apply(this.settings);
+    this.difficulty = this.settings.difficulty;
+    this.rng = new Rng(seed);
+    const rng = this.rng;
+    this.world = new World(this.settings, seed);
+    this.engine.scene.add(this.world.group);
+    this.phys = new Physics(this.world.colliders);
+    this.fx = new Effects(this.engine.scene);
+    this.holder = new THREE.Group();
+    this.engine.scene.add(this.holder);
+    this.actors = [];
+    this.ended = false;
+    this.failT = -1;
+    this.endT = -1;
+    this.briefed = false;
+    this.stats = { shots: 0, hits: 0, crimKilled: 0, crimArrested: 0, hostKilled: 0, hostSaved: 0, agentsLost: 0, excess: 0, friendly: 0, start: 0 };
+    const w = this.world;
+
+    // player
+    const pa = this.makeActor('player', 'player', w.spawn.clone(), Math.PI);
+    pa.name = 'Силбон';
+    this.player = pa;
+    this.pw = new WeaponInstance('glock');
+    this.pw.model.group.visible = false;
+    this.engine.scene.add(this.pw.model.group);
+    pa.weapon = this.pw;
+    Object.assign(this.ps, { yaw: 0, pitch: 0, drawn: 0, wantDrawn: false, aim: 0, reloadT: -1, magDropped: false, down: false, trauma: 0, hitFlash: 0, concuss: 0, kickP: 0, kickY: 0, eDown: false, cuff: null, wheelOpen: false, deadT: 0, suppress: 0 });
+
+    // squad
+    const n = this.settings.agents;
+    for (let i = 0; i < n; i++) {
+      const p = w.spawn.clone().add(V((i - (n - 1) / 2) * 1.8, 0, 2.6 + (i % 2) * 0.7));
+      const a = this.makeActor('kbr', 'kbr', p, Math.PI);
+      a.name = CALLSIGNS[i];
+      a.slot = i;
+      a.weapon = new WeaponInstance('rifle');
+      this.engine.scene.add(a.weapon.model.group);
+    }
+    // coordinator
+    const c = this.makeActor('coord', 'coord', w.coordPos.clone(), 0);
+    c.name = 'Координатор';
+    c.yaw = c.yawGoal = Math.atan2(w.spawn.x - c.pos.x, w.spawn.z - c.pos.z);
+
+    // balance
+    const rooms = w.rooms.filter((r) => r.type !== 'corridor');
+    const base = rooms.length * 0.5 + w.area / 220;
+    const k = 0.65 + 0.12 * this.settings.agents;
+    this.nCrim = clamp(Math.round(base * k), 2, 9);
+    this.nHost = clamp(Math.round(rooms.length * 0.3 + rng.range(0, 1.5)), 1, 6);
+    const order = rng.shuffle([...rooms]);
+    const crimRooms = order.slice(0, Math.max(2, Math.ceil(this.nCrim / 1.6)));
+    for (let i = 0; i < this.nCrim; i++) {
+      const r = crimRooms[i % crimRooms.length];
+      const pt = w.freePoint(r, rng, 0.9) ?? r.center.clone();
+      const a = this.makeActor('crim', 'crim', pt, rng.range(0, Math.PI * 2));
+      a.name = `Преступник ${i + 1}`;
+      a.home = r;
+      a.morale = [70, 85, 100][this.difficulty] + rng.range(-10, 15);
+      a.weapon = rng.chance(0.7) ? new WeaponInstance('glock', 0x3a3a3c) : new WeaponInstance('smg');
+      a.weapon.model.group.visible = false;
+      this.engine.scene.add(a.weapon.model.group);
+    }
+    for (let i = 0; i < this.nHost; i++) {
+      const withCrims = rng.chance(0.65);
+      const r = withCrims ? crimRooms[i % crimRooms.length] : order[(i + crimRooms.length) % order.length];
+      const pt = w.freePoint(r, rng, 0.9) ?? r.center.clone();
+      const a = this.makeActor('hostage', 'civ', pt, rng.range(0, Math.PI * 2));
+      a.name = `Заложник ${i + 1}`;
+      a.home = r;
+    }
+    this.refreshOutline();
+    ui.set({ markers: [], prompt: null, dialog: null, wheel: null, subtitle: null, letterbox: 0, report: null });
+  }
+
+  private makeActor(faction: Faction, kind: 'player' | 'kbr' | 'crim' | 'civ' | 'coord', pos: THREE.Vector3, yaw: number): Actor {
+    const rig = new Rig(randomLook(kind, this.rng), this.holder);
+    const a = new Actor(faction, rig);
+    a.pos.copy(pos);
+    a.yaw = a.yawGoal = yaw;
+    rig.root.position.copy(pos);
+    rig.root.rotation.y = yaw;
+    rig.root.updateMatrixWorld(true);
+    this.actors.push(a);
+    return a;
+  }
+
+  private refreshOutline() {
+    const objs: THREE.Object3D[] = [];
+    for (const a of this.actors) {
+      if (a.faction !== 'kbr') continue;
+      objs.push(a.rig.root);
+      if (a.ragdoll) objs.push(...a.rig.boneList());
+      if (a.weapon) objs.push(a.weapon.model.group);
+    }
+    this.engine.setOutline(objs);
+  }
+
+  // =============== input ===============
+  private bind() {
+    window.addEventListener('keydown', this.onKeyDown);
+    window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('mousedown', this.onMouseDown);
+    window.addEventListener('mouseup', this.onMouseUp);
+    window.addEventListener('mousemove', this.onMouseMove);
+    window.addEventListener('blur', this.onBlur);
+    window.addEventListener('contextmenu', this.noCtx);
+    document.addEventListener('pointerlockchange', this.onLock);
+    document.addEventListener('pointerlockerror', this.onLockErr);
+  }
+  private unbind() {
+    window.removeEventListener('keydown', this.onKeyDown);
+    window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('mousedown', this.onMouseDown);
+    window.removeEventListener('mouseup', this.onMouseUp);
+    window.removeEventListener('mousemove', this.onMouseMove);
+    window.removeEventListener('blur', this.onBlur);
+    window.removeEventListener('contextmenu', this.noCtx);
+    document.removeEventListener('pointerlockchange', this.onLock);
+    document.removeEventListener('pointerlockerror', this.onLockErr);
+  }
+  private noCtx = (e: Event) => e.preventDefault();
+  private onBlur = () => {
+    this.keys.clear();
+    this.lmb = false;
+  };
+  private get locked() {
+    return document.pointerLockElement === this.canvas;
+  }
+  requestLock() {
+    try {
+      const r = this.canvas.requestPointerLock() as unknown as Promise<void> | undefined;
+      if (r && typeof r.catch === 'function') r.catch(() => (this.noLock = true));
+    } catch {
+      this.noLock = true;
+    }
+  }
+  private onLock = () => {
+    if (!this.locked && !this.noLock && !this.ended && ['play', 'dialog', 'intro'].includes(this.mode) && !this.paused) {
+      this.paused = true;
+      this.keys.clear();
+      this.lmb = false;
+      this.ps.eDown = false;
+      this.closeWheel(false);
+      ui.set({ screen: 'pause' });
+    }
+  };
+  private onLockErr = () => {
+    this.noLock = true;
+  };
+  resume() {
+    this.paused = false;
+    ui.set({ screen: 'game' });
+    this.requestLock();
+    this.last = performance.now();
+  }
+
+  private onKeyDown = (e: KeyboardEvent) => {
+    if (this.paused || ui.get().screen === 'menu' || ui.get().screen === 'settings') return;
+    if (e.repeat) {
+      if (['Space', 'ArrowUp', 'ArrowDown'].includes(e.code)) e.preventDefault();
+      return;
+    }
+    this.keys.add(e.code);
+    const p = this.ps;
+    if (e.code === 'Space' || e.code === 'Enter') {
+      e.preventDefault();
+      if (this.mode === 'intro') this.intro.t = Math.max(this.intro.t, 13);
+      else if (this.mode === 'dialog') this.advanceDialog();
+    }
+    if (this.mode === 'dialog' && e.code === 'KeyE') this.advanceDialog();
+    if (this.mode !== 'play' || !this.player.alive) return;
+    if (e.code === 'Digit1' && !p.cuff) p.wantDrawn = !p.wantDrawn;
+    if (e.code === 'KeyE' && !p.cuff) {
+      p.eDown = true;
+      p.eT = 0;
+      p.eTarget = this.interact;
+    }
+  };
+  private onKeyUp = (e: KeyboardEvent) => {
+    this.keys.delete(e.code);
+    const p = this.ps;
+    if (e.code === 'KeyE' && p.eDown) {
+      p.eDown = false;
+      if (p.wheelOpen) {
+        const sel = p.wheelSel;
+        const ag = p.wheelAgent;
+        this.closeWheel(true);
+        if (sel >= 0 && ag) this.issueOrder(ag, sel);
+      } else if (p.eT < 0.4 && p.eTarget && this.mode === 'play') this.tap(p.eTarget);
+      p.eTarget = null;
+    }
+  };
+  private onMouseDown = (e: MouseEvent) => {
+    if (e.button !== 0) return;
+    if (this.paused || ui.get().screen !== 'game') return;
+    if (this.mode === 'dialog') return this.advanceDialog();
+    if (this.mode === 'intro') {
+      this.intro.t = Math.max(this.intro.t, 13);
+      return;
+    }
+    if (!this.locked && !this.noLock) this.requestLock();
+    this.lmb = true;
+    this.fireBuf = 0.25;
+    if (this.ps.wheelOpen && this.ps.wheelSel >= 0 && this.ps.wheelAgent) {
+      const sel = this.ps.wheelSel;
+      const ag = this.ps.wheelAgent;
+      this.closeWheel(true);
+      this.ps.eDown = false;
+      this.issueOrder(ag, sel);
+    }
+  };
+  private onMouseUp = (e: MouseEvent) => {
+    if (e.button === 0) this.lmb = false;
+  };
+  private onMouseMove = (e: MouseEvent) => {
+    if (this.paused) return;
+    if (this.locked || this.noLock) {
+      this.mdx += e.movementX;
+      this.mdy += e.movementY;
+    }
+  };
+
+  // =============== main loop ===============
+  private loop = (now: number) => {
+    this.raf = requestAnimationFrame(this.loop);
+    const dtReal = clamp((now - this.last) / 1000, 0, 0.05);
+    this.last = now;
+    if (!this.paused) this.update(dtReal);
+    this.engine.render(this.time);
+  };
+
+  private update(dtReal: number) {
+    this.time += dtReal;
+    const p = this.ps;
+    this.timeScale = damp(this.timeScale, p.wheelOpen ? 0.15 : 1, 8, dtReal);
+    const dt = dtReal * this.timeScale;
+    if (this.mode === 'intro') this.updateIntro(dtReal);
+    this.updatePlayer(dt, dtReal);
+    for (const a of this.actors) if (a !== this.player && a.active) this.ai.update(a, dt);
+    this.updateActors(dt);
+    this.phys.step(dt);
+    this.fx.update(dt);
+    this.world.update(dt, this.time, this.mode === 'play' || this.mode === 'dead' ? this.player.pos : this.mode === 'menu' ? this.world.menuFocus : this.camPos);
+    this.updateCamera(dt, dtReal);
+    this.rain.visible = this.mode === 'menu';
+    if (this.rain.visible) this.updateRain(dtReal);
+    if (this.mode === 'play' || this.mode === 'dialog' || this.mode === 'dead') this.updateRules(dt, dtReal);
+    this.updateHud(dtReal);
+    this.mdx = 0;
+    this.mdy = 0;
+    this.fireBuf = Math.max(0, this.fireBuf - dtReal);
+    if (!this.lmb) this.fireBuf = Math.max(0, this.fireBuf);
+  }
+
+  private updateRain(dt: number) {
+    const cam = this.engine.camera.position;
+    this.rain.position.set(cam.x, 0, cam.z);
+    const a = this.rainPos;
+    for (let i = 0; i < a.length; i += 6) {
+      const fall = 30 * dt;
+      a[i + 1] -= fall;
+      a[i + 4] -= fall;
+      if (a[i + 1] < 0) {
+        const x = (Math.random() - 0.5) * 50;
+        const z = (Math.random() - 0.5) * 50;
+        a[i] = x;
+        a[i + 3] = x - 0.05;
+        a[i + 2] = z;
+        a[i + 5] = z + 0.02;
+        a[i + 1] = 20 + Math.random() * 4;
+        a[i + 4] = a[i + 1] + 0.7;
+      }
+    }
+    (this.rain.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+  }
+
+  // =============== mission flow ===============
+  startMission() {
+    this.requestLock();
+    ui.set({ black: 1, screen: 'game', report: null });
+    this.paused = false;
+    setTimeout(() => {
+      this.loadMission((Math.random() * 1e9) | 0);
+      this.mode = 'intro';
+      this.intro.t = 0;
+      this.timeScale = 1;
+      this.stats.start = this.time;
+      this.engine.fx.fade.value = 0;
+      this.last = performance.now();
+      ui.set({ black: 0, skipHint: true, letterbox: 0 });
+    }, 80);
+  }
+
+  toMenu() {
+    if (document.pointerLockElement) document.exitPointerLock();
+    ui.set({ black: 1 });
+    setTimeout(() => {
+      this.loadMission((Math.random() * 1e9) | 0);
+      this.mode = 'menu';
+      this.paused = false;
+      this.engine.fx.fade.value = 0;
+      ui.set({ screen: 'menu', black: 0, report: null, prompt: null, crosshair: false, hint: false, skipHint: false });
+    }, 400);
+  }
+
+  private updateIntro(dtReal: number) {
+    const it = this.intro;
+    it.t += dtReal;
+    const w = this.world;
+    const T = 13;
+    const tr = 2.4;
+    const u = smooth(Math.min(1, it.t / T));
+    const th = u * Math.PI * 2 * 0.94;
+    const rx = w.hx + 17;
+    const rz = w.hz + 17;
+    const h = 8 + 3.5 * Math.sin(u * Math.PI * 2) + 2;
+    this.cine.pos.set(Math.sin(th) * rx, h, Math.cos(th) * rz + 4);
+    _m4.lookAt(this.cine.pos, _a.set(0, 2.2, 0), V(0, 1, 0));
+    this.cine.quat.setFromRotationMatrix(_m4);
+    this.cine.fov = 52;
+    this.cine.blend = it.t < T ? 1 : 1 - smooth((it.t - T) / tr);
+    const lb = it.t < T + 0.5 ? Math.min(1, it.t / 1.2) : 1 - smooth((it.t - T - 0.5) / 1.8);
+    ui.set({ letterbox: lb, skipHint: it.t < T });
+    if (it.t >= T + tr) {
+      this.mode = 'play';
+      this.cine.blend = 0;
+      ui.set({ letterbox: 0, skipHint: false, hint: true });
+      this.hintT = 16;
+    }
+  }
+
+  private startDialog(c: Actor) {
+    this.mode = 'dialog';
+    this.ps.wantDrawn = false;
+    const w = this.world;
+    const crim = this.nCrim;
+    const host = this.nHost + (Math.random() < 0.5 ? 1 : 0);
+    const n = w.entrances.length;
+    const ids = w.entrances.map((e) => `Вход ${e.id}`);
+    const S = (t: string, b = false): Seg => ({ t, b });
+    const size = ['небольшое', 'среднее', 'крупное'][this.settings.size];
+    const pages: Seg[][] = [
+      [S('Силбон, ситуация следующая. Внутри зафиксировано '), S('вооружённое ограбление с захватом заложников', true), S('. По предварительным данным, внутри '), S(`${crim} ${plural(crim, 'преступник', 'преступника', 'преступников')}`, true), S(' и около '), S(`${host} ${plural(host, 'гражданский', 'гражданских', 'гражданских')}`, true), S('.')],
+      [S(`Здание — «${w.buildingName.toLowerCase()}», ${size}, около `), S(`${Math.round(w.area)} м²`, true), S(', '), S(`${w.roomCount} помещений`, true), S('. Здание имеет '), S(`${n} ${plural(n, 'вход', 'входа', 'входов')}`, true), S(': '), S(ids.join(', '), true), S('. Входы отмечены маркерами.')],
+      [S('С тобой '), S(`${this.settings.agents} ${plural(this.settings.agents, 'боец', 'бойца', 'бойцов')}`, true), S('. Подойди к бойцу и '), S('удерживай E', true), S(' — откроется круг приказов. Сдавшихся и заложников — '), S('задерживать', true), S(' клавишей '), S('E', true), S('.')],
+      [S('Огонь по заложникам '), S('недопустим', true), S(' — это провалит операцию. Пистолет — '), S('1', true), S(', прицел — '), S('Shift', true), S('. Работаем, Силбон. Удачи.')],
+    ];
+    ui.set({ dialog: { pages, index: 0 }, letterbox: 1, prompt: null, hint: false });
+    void c;
+  }
+  private advanceDialog() {
+    const d = ui.get().dialog;
+    if (!d) return;
+    if (d.index + 1 >= d.pages.length) {
+      this.mode = 'play';
+      this.briefed = true;
+      ui.set({ dialog: null, letterbox: 0 });
+    } else ui.set({ dialog: { ...d, index: d.index + 1 } });
+  }
+
+  // =============== interaction ===============
+  private computeInteract(): Interact | null {
+    const p = this.player;
+    let best: Interact | null = null;
+    const fx = Math.sin(p.yaw);
+    const fz = Math.cos(p.yaw);
+    for (const a of this.actors) {
+      if (a === p || !a.alive) continue;
+      let type: Interact['type'] | null = null;
+      if (a.faction === 'coord') type = 'talk';
+      else if (a.faction === 'kbr') type = 'order';
+      else if ((a.faction === 'crim' && (a.surrendered || a.downed) && !a.cuffed) || (a.faction === 'hostage' && !a.cuffed)) type = 'cuff';
+      if (!type) continue;
+      const dx = a.pos.x - p.pos.x;
+      const dz = a.pos.z - p.pos.z;
+      const d = Math.hypot(dx, dz);
+      if (d > 2.5 || d < 0.01) continue;
+      if ((dx * fx + dz * fz) / d < 0.45) continue;
+      if (!best || d < best.d) best = { type, actor: a, d };
+    }
+    return best;
+  }
+
+  private tap(t: Interact) {
+    if (t.type === 'talk') this.startDialog(t.actor);
+    else if (t.type === 'cuff') {
+      this.ps.cuff = { target: t.actor, t: 0 };
+      this.ps.wantDrawn = this.ps.wantDrawn && false;
+    }
+  }
+
+  private openWheel(agent: Actor) {
+    const p = this.ps;
+    p.wheelOpen = true;
+    p.wheelAgent = agent;
+    p.wheelX = p.wheelY = 0;
+    p.wheelSel = -1;
+    p.wheelItems = ['Следовать за мной', 'Ждать на позиции', ...this.world.entrances.map((e) => `Выдвинуться ко входу ${e.id}`), 'Штурмовать и зачистить комнату', 'Задержать / вывести заложника'];
+    ui.set({ wheel: { items: p.wheelItems, sel: -1 }, prompt: null });
+  }
+  private closeWheel(_confirm: boolean) {
+    const p = this.ps;
+    if (!p.wheelOpen) return;
+    p.wheelOpen = false;
+    p.wheelAgent = null;
+    ui.set({ wheel: null });
+  }
+
+  private pickRoom(): Room | null {
+    const w = this.world;
+    const p = this.player;
+    const inside = Math.abs(p.pos.x) < w.hx && Math.abs(p.pos.z) < w.hz;
+    const ref = V();
+    if (inside) ref.set(p.pos.x + Math.sin(p.yaw) * 5, 0, p.pos.z + Math.cos(p.yaw) * 5);
+    else {
+      let bd = 1e9;
+      for (const e of w.entrances) {
+        const d = Math.hypot(e.door.x - p.pos.x, e.door.z - p.pos.z);
+        if (d < bd) {
+          bd = d;
+          ref.copy(e.inn);
+        }
+      }
+    }
+    let best: Room | null = null;
+    let bd = 1e9;
+    for (const r of w.rooms) {
+      if (r.type === 'corridor' || r.cleared) continue;
+      const d = Math.hypot(r.center.x - ref.x, r.center.z - ref.z);
+      if (d < bd) {
+        bd = d;
+        best = r;
+      }
+    }
+    return best;
+  }
+
+  private issueOrder(a: Actor, idx: number) {
+    const w = this.world;
+    const nE = w.entrances.length;
+    const o = a.order;
+    a.nodT = 0.7;
+    a.cuffTarget = null;
+    a.cuffT = 0;
+    if (idx === 0) {
+      o.type = 'follow';
+      this.say(a.name, 'Есть, иду за вами.');
+    } else if (idx === 1) {
+      o.type = 'hold';
+      o.holdPos.copy(a.pos);
+      o.holdYaw = a.yaw;
+      this.say(a.name, 'Принял. Жду на позиции.');
+    } else if (idx < 2 + nE) {
+      const e: Entrance = w.entrances[idx - 2];
+      o.type = 'move';
+      o.ent = e;
+      this.say(a.name, `Выдвигаюсь ко входу ${e.id}.`);
+    } else if (idx === 2 + nE) {
+      const r = this.pickRoom();
+      if (!r) {
+        this.say(a.name, 'Все помещения уже зачищены.');
+        return;
+      }
+      o.type = 'clear';
+      o.room = r;
+      o.wpI = 0;
+      this.say(a.name, 'Штурмую и зачищаю помещение.');
+    } else {
+      o.type = 'detain';
+      this.say(a.name, 'Задерживаю подозреваемого.');
+    }
+  }
+
+  // =============== player ===============
+  private updatePlayer(dt: number, dtReal: number) {
+    const p = this.ps;
+    const a = this.player;
+    const pw = this.pw;
+    const play = this.mode === 'play';
+    const alive = a.alive;
+    const k = this.keys;
+    const vit = clamp(a.vitality / 100, 0, 1);
+    const inputOK = play && alive && !p.cuff;
+
+    if (!alive || this.mode === 'dead') {
+      this.mdx = this.mdy = 0;
+      return;
+    }
+    // look
+    if (inputOK && !p.wheelOpen) {
+      const sens = 0.0022 * this.settings.sensitivity * (p.aim > 0.5 ? 0.75 : 1);
+      p.yaw -= this.mdx * sens;
+      p.pitch = clamp(p.pitch - this.mdy * sens, -1.45, 1.4);
+    }
+    if (p.wheelOpen) {
+      p.wheelX += this.mdx;
+      p.wheelY += this.mdy;
+      const l = Math.hypot(p.wheelX, p.wheelY);
+      if (l > 130) {
+        p.wheelX *= 130 / l;
+        p.wheelY *= 130 / l;
+      }
+      let sel = -1;
+      if (l > 28) {
+        const n = p.wheelItems.length;
+        let ang = Math.atan2(p.wheelX, -p.wheelY);
+        if (ang < 0) ang += Math.PI * 2;
+        sel = Math.round(ang / ((Math.PI * 2) / n)) % n;
+      }
+      if (sel !== p.wheelSel) {
+        p.wheelSel = sel;
+        ui.set({ wheel: { items: p.wheelItems, sel } });
+      }
+    }
+    // interact
+    this.interact = play && !p.cuff ? this.computeInteract() : null;
+    if (p.eDown) {
+      p.eT += dtReal;
+      if (p.eT >= 0.4 && !p.wheelOpen && p.eTarget && p.eTarget.type === 'order') this.openWheel(p.eTarget.actor);
+    }
+    // wish
+    const wish = V();
+    if (inputOK && !p.wheelOpen) {
+      const fx = -Math.sin(p.yaw);
+      const fz = -Math.cos(p.yaw);
+      const rx = Math.cos(p.yaw);
+      const rz = -Math.sin(p.yaw);
+      if (k.has('KeyW')) wish.x += fx, (wish.z += fz);
+      if (k.has('KeyS')) wish.x -= fx, (wish.z -= fz);
+      if (k.has('KeyD')) wish.x += rx, (wish.z += rz);
+      if (k.has('KeyA')) wish.x -= rx, (wish.z -= rz);
+    }
+    const crouchKey = k.has('KeyC') || k.has('ControlLeft') || k.has('ControlRight');
+    a.crouchGoal = p.down ? 0 : crouchKey && inputOK ? 1 : 0;
+    a.crouch = damp(a.crouch, a.crouchGoal, 9, dt);
+    let speed = p.down ? 0.55 : lerp(2.4, 1.2, a.crouch);
+    speed *= 1 - 0.35 * p.aim;
+    speed *= 0.5 + 0.5 * vit;
+    if (wish.lengthSq() > 0) wish.normalize().multiplyScalar(speed);
+    this.moveActor(a, wish, dt);
+    a.yaw = a.yawGoal = p.yaw + Math.PI;
+    // footsteps -> noise
+    const sp = Math.hypot(a.vel.x, a.vel.z);
+    if (sp > 0.8) {
+      p.stepT -= dt;
+      if (p.stepT <= 0) {
+        p.stepT = 0.55;
+        this.noise(a.pos, a.crouch > 0.5 || p.down ? 3.5 : 8, a);
+      }
+    }
+    // weapon state
+    if (this.mode !== 'play') p.wantDrawn = false;
+    p.drawn = clamp(p.drawn + (p.wantDrawn && !p.cuff ? 1 : -1) * dt * 3.2, 0, 1);
+    const wantShoot = (this.lmb || this.fireBuf > 0) && inputOK && !p.wheelOpen;
+    let aimT = (k.has('ShiftLeft') || k.has('ShiftRight')) && p.drawn > 0.8 && inputOK && p.reloadT < 0 ? 1 : 0;
+    if (wantShoot && p.drawn > 0.5) aimT = Math.max(aimT, 0.65);
+    p.aim = damp(p.aim, aimT, 13, dt);
+    // aim direction w/ sway
+    const lack = 1 - vit;
+    const sway = 0.0012 + (1 - p.aim) * 0.0028 + (a.armHit ? 0.011 : 0) + lack * 0.003 + sp * 0.0016 + p.suppress * 0.002;
+    const t = this.time;
+    const sx = (Math.sin(t * 1.1) + 0.5 * Math.sin(t * 2.3 + 1)) * sway;
+    const sy = (Math.sin(t * 1.3 + 2) + 0.5 * Math.sin(t * 2.9)) * sway;
+    const e = new THREE.Euler(p.pitch + p.kickP + sy, p.yaw + p.kickY + sx, 0, 'YXZ');
+    this.playerAimDir.set(0, 0, -1).applyEuler(e);
+    // fire
+    if (wantShoot && p.drawn > 0.92 && p.aim > 0.5 && p.reloadT < 0 && pw.cd <= 0 && pw.ammo > 0) {
+      const moving = sp > 0.5 ? 1.4 : 1;
+      let spread = lerp(3.2, 0.22, smooth((p.aim - 0.5) / 0.5)) * moving;
+      if (a.armHit) spread += 3.5;
+      if (p.concuss > 0) spread += 3;
+      if (p.down) spread += 1.2;
+      this.fireBuf = 0;
+      this.fire(a, null, spread);
+      if (this.pw.ammo === 0) p.reloadT = 0;
+    }
+    if (p.reloadT >= 0) {
+      p.reloadT += dt / RELOAD_T;
+      if (!p.magDropped && p.reloadT > 0.24) {
+        p.magDropped = true;
+        this.dropMag(pw);
+      }
+      if (p.reloadT >= 1) {
+        pw.ammo = pw.def.mag;
+        p.reloadT = -1;
+        p.magDropped = false;
+      }
+    }
+    // manual-less: reload also if empty and idle
+    if (pw.ammo === 0 && p.reloadT < 0 && p.drawn > 0.9) p.reloadT = 0;
+    p.kickP *= Math.exp(-dt * 9);
+    p.kickY *= Math.exp(-dt * 9);
+    p.suppress = Math.max(0, p.suppress - dt * 2);
+
+    // cuffing
+    if (p.cuff) {
+      const c = p.cuff;
+      const d = Math.hypot(c.target.pos.x - a.pos.x, c.target.pos.z - a.pos.z);
+      if (!c.target.alive || c.target.cuffed || d > 3) p.cuff = null;
+      else {
+        c.t += dt;
+        if (c.t >= 1.8) {
+          this.cuff(c.target, a);
+          p.cuff = null;
+        }
+      }
+    }
+    // intent
+    const it = a.intent;
+    it.hands = p.cuff ? 'cuff' : p.drawn > 0.02 ? 'weapon' : 'down';
+    it.weapon = pw;
+    it.weaponBlend = p.cuff ? 0 : smooth(p.drawn);
+    it.aimDir.copy(this.playerAimDir);
+    it.aimAmount = p.aim * smooth(p.drawn);
+    it.eyePos = this.camPos;
+    it.reload = p.reloadT;
+    it.slideLock = pw.ammo === 0 || (p.reloadT >= 0 && p.reloadT < 0.86 && p.magDropped);
+    it.recoil = pw.recoil;
+    it.pose = p.down ? 'sit' : 'stand';
+    it.tremble = a.armHit ? 1 : p.concuss > 0 ? 0.4 : 0;
+    it.hunch = lack > 0.45 ? (lack - 0.45) * 0.6 : 0;
+    it.fpv = true;
+    if (p.cuff) {
+      const tg = p.cuff.target;
+      it.cuffTarget = _a.set(tg.pos.x, tg.ragdoll ? tg.pos.y + 0.2 : 0.85, tg.pos.z).clone();
+    }
+    // bleeding
+    this.tickBleed(a, dt);
+  }
+
+  private dropMag(w: WeaponInstance) {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(0.026, 0.1, 0.042), new THREE.MeshStandardMaterial({ color: 0x0e0e0f, roughness: 0.5 }));
+    m.castShadow = true;
+    w.model.mag.getWorldPosition(_a);
+    _a.y -= 0.06;
+    this.engine.scene.add(m);
+    this.phys.addProp(m, V(0.013, 0.05, 0.021), _a.clone(), new THREE.Quaternion(), V((Math.random() - 0.5) * 0.4, -0.3, (Math.random() - 0.5) * 0.4), V(Math.random() * 3, 0, Math.random() * 3));
+  }
+
+  private tickBleed(a: Actor, dt: number) {
+    if (!a.alive || a.bleed <= 0) return;
+    a.vitality -= a.bleed * dt * (a === this.player ? 0.8 : 0.55);
+    if (a.vitality <= 0) this.killActor(a, V(0, 0, 1), null, a.pos, null);
+  }
+
+  // =============== actors ===============
+  moveActor(a: Actor, wish: THREE.Vector3, dt: number) {
+    a.vel.x = damp(a.vel.x, wish.x, 9, dt);
+    a.vel.z = damp(a.vel.z, wish.z, 9, dt);
+    a.pos.x += a.vel.x * dt;
+    a.pos.z += a.vel.z * dt;
+    for (const b of this.world.colliders) {
+      if (b.minY > 1.0) continue;
+      if (a.pos.x < b.minX - 0.4 || a.pos.x > b.maxX + 0.4 || a.pos.z < b.minZ - 0.4 || a.pos.z > b.maxZ + 0.4) continue;
+      pushCircle(a.pos, 0.28, b);
+    }
+    for (const o of this.actors) {
+      if (o === a || !o.active) continue;
+      const dx = a.pos.x - o.pos.x;
+      const dz = a.pos.z - o.pos.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < 0.2 && d2 > 1e-6) {
+        const d = Math.sqrt(d2);
+        const push = (0.45 - d) * 0.5;
+        a.pos.x += (dx / d) * push;
+        a.pos.z += (dz / d) * push;
+      }
+    }
+  }
+
+  private updateActors(dt: number) {
+    for (const a of this.actors) {
+      const w = a.weapon;
+      if (w) {
+        w.cd = Math.max(0, w.cd - dt);
+        w.recoil = Math.max(0, w.recoil - dt * 9);
+        if (w.flashT > 0) {
+          w.flashT -= dt;
+          if (w.flashT <= 0) w.model.flash.visible = false;
+        }
+      }
+      if (a.ragdoll) {
+        a.ragdoll.pelvisPos(a.pos);
+        a.vel.set(0, 0, 0);
+        if (a.alive) this.tickBleed(a, dt);
+        continue;
+      }
+      if (!a.alive) continue;
+      if (a !== this.player) {
+        a.crouch = damp(a.crouch, a.crouchGoal, 8, dt);
+        a.yaw = dampAngle(a.yaw, a.yawGoal, 9, dt);
+        this.tickBleed(a, dt);
+        if (!a.alive) continue;
+      }
+      const it = a.intent;
+      it.vel.copy(a.vel);
+      it.crouch = a.crouch;
+      it.time = this.time;
+      it.limp = a.limp;
+      it.limpSide = a.limpSide;
+      if (a !== this.player) {
+        it.fpv = false;
+        if (a.limp > 0) it.hunch = Math.max(it.hunch, 0.2);
+        if (a.torsoHit && it.hunch < 0.3 && a.faction !== 'hostage') it.hunch = 0.3;
+      }
+      a.rig.root.position.copy(a.pos);
+      a.rig.root.rotation.y = a.yaw;
+      a.rig.update(dt, it);
+      if (w && !it.weapon) w.model.group.visible = false;
+      // reset per-frame intent
+      it.hands = 'down';
+      if (a !== this.player) {
+        it.weapon = null;
+        it.weaponBlend = 0;
+        it.aimAmount = 0;
+        it.pose = 'stand';
+        it.hunch = 0;
+        it.tremble = 0;
+        it.lookDir = null;
+        it.cuffTarget = null;
+        it.reload = -1;
+      }
+    }
+  }
+
+  // =============== ballistics ===============
+  los(from: THREE.Vector3, to: THREE.Vector3): boolean {
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const dz = to.z - from.z;
+    const d = Math.hypot(dx, dy, dz);
+    if (d < 0.01) return true;
+    const ix = dx / d;
+    const iy = dy / d;
+    const iz = dz / d;
+    for (const b of this.world.colliders) {
+      if (rayBox(from.x, from.y, from.z, ix, iy, iz, b, d) < d) return false;
+    }
+    return true;
+  }
+
+  noise(pos: THREE.Vector3, radius: number, src: Actor | null) {
+    for (const a of this.actors) {
+      if (a === src || !a.active) continue;
+      const d = Math.hypot(a.pos.x - pos.x, a.pos.z - pos.z);
+      if (d > radius) continue;
+      if (a.faction === 'crim') {
+        if (a.surrendered || a.cuffed || a.downed) continue;
+        if (!a.target) {
+          a.alertT = 8;
+          a.alertPos = pos.clone();
+          a.morale -= radius > 20 ? 4 : 0.5;
+          if (!a.coverPos && Math.random() < 0.7) a.coverPos = this.ai.findCover(a, pos);
+        }
+      } else if (a.faction === 'hostage' && radius > 20) a.panic = 1;
+    }
+  }
+
+  say(who: string, text: string) {
+    ui.set({ subtitle: `${who}: «${text}»` });
+    this.subT = 2.8;
+  }
+
+  fire(shooter: Actor, target: THREE.Vector3 | null, spreadDeg: number): boolean {
+    const w = shooter.weapon;
+    if (!w || w.ammo <= 0) return false;
+    w.ammo--;
+    w.cd = w.def.rate;
+    w.recoil = 1;
+    w.flashT = 0.05;
+    w.model.flash.visible = true;
+    w.model.flash.rotation.z = Math.random() * 6;
+    shooter.lastShotT = this.time;
+    const g = w.model.group;
+    g.updateMatrixWorld(true);
+    const muzzle = w.model.muzzle.getWorldPosition(V());
+    const origin = V();
+    const dir = V();
+    const isP = shooter === this.player;
+    if (isP) {
+      origin.copy(this.camPos);
+      dir.copy(this.playerAimDir);
+    } else {
+      origin.copy(muzzle);
+      dir.subVectors(target!, muzzle).normalize();
+    }
+    // spread
+    const sp = (spreadDeg * Math.PI) / 180;
+    if (sp > 0) {
+      const ang = sp * Math.sqrt(Math.random());
+      const rot = Math.random() * Math.PI * 2;
+      const side = V().crossVectors(dir, V(0, 1, 0));
+      if (side.lengthSq() < 1e-6) side.set(1, 0, 0);
+      side.normalize();
+      const up = V().crossVectors(side, dir).normalize();
+      dir.addScaledVector(side, Math.sin(ang) * Math.cos(rot)).addScaledVector(up, Math.sin(ang) * Math.sin(rot)).normalize();
+    }
+    this.castBullet(shooter, origin, dir, muzzle);
+    this.fx.flash(muzzle, 50);
+    const right = V(-1, 0, 0).transformDirection(g.matrixWorld);
+    this.fx.casing(w.model.slide ? w.model.slide.getWorldPosition(V()).addScaledVector(V(0, 0.03, 0.05).transformDirection(g.matrixWorld), 0.5) : muzzle, right, V(0, 1, 0));
+    this.noise(shooter.pos, 45, shooter);
+    if (isP) {
+      const p = this.ps;
+      p.kickP += 0.016 + Math.random() * 0.007;
+      p.kickY += (Math.random() - 0.5) * 0.007;
+      p.trauma = Math.min(1, p.trauma + 0.08);
+      this.stats.shots++;
+    }
+    return true;
+  }
+
+  private castBullet(shooter: Actor, o: THREE.Vector3, d: THREE.Vector3, muzzle: THREE.Vector3) {
+    let bestT = 120;
+    let hitBox = null as null | (typeof this.world.colliders)[number];
+    let hitActor: Actor | null = null;
+    let hitReg: HitRegion | null = null;
+    for (const b of this.world.colliders) {
+      const t = rayBox(o.x, o.y, o.z, d.x, d.y, d.z, b, bestT);
+      if (t < bestT) {
+        bestT = t;
+        hitBox = b;
+      }
+    }
+    for (const a of this.actors) {
+      if (a === shooter) continue;
+      const c = a.ragdoll ? a.ragdoll.pelvisPos(_a) : _a.set(a.pos.x, a.pos.y + 0.9, a.pos.z);
+      const rr = a.ragdoll ? 1.5 : 1.15;
+      _b.subVectors(c, o);
+      const tp = _b.dot(d);
+      if (tp < -1.5) continue;
+      if (_c.copy(_b).addScaledVector(d, -tp).length() > rr) continue;
+      for (const reg of a.rig.regions) {
+        reg.bone.updateWorldMatrix(true, false);
+        const A = reg.bone.localToWorld(V().copy(reg.a));
+        const B = reg.bone.localToWorld(V().copy(reg.b));
+        raySeg(o, d, A, B, _hit);
+        if (_hit.dist < reg.r) {
+          let t = _hit.t - Math.sqrt(Math.max(0, reg.r * reg.r - _hit.dist * _hit.dist));
+          if (t < 0.02) t = 0.02;
+          if (t < bestT) {
+            bestT = t;
+            hitActor = a;
+            hitReg = reg;
+            hitBox = null;
+          }
+        }
+      }
+    }
+    // suppression of the player
+    if (shooter !== this.player && this.player.alive) {
+      _b.set(this.player.pos.x, 1.4, this.player.pos.z).sub(o);
+      const tp = _b.dot(d);
+      if (tp > 0 && tp < bestT + 1) {
+        const dd = _c.copy(_b).addScaledVector(d, -tp).length();
+        if (dd < 1.6 && hitActor !== this.player) {
+          this.ps.trauma = Math.min(1, this.ps.trauma + 0.12);
+          this.ps.suppress = 1;
+        }
+      }
+    }
+    const pt = V().copy(o).addScaledVector(d, bestT);
+    if (hitActor && hitReg) {
+      if (shooter === this.player && hitActor.faction === 'crim') this.stats.hits++;
+      this.damageActor(hitActor, hitReg, pt, d, shooter);
+    } else if (hitBox) {
+      const b = hitBox;
+      const n = V(0, 1, 0);
+      const ds = [
+        [Math.abs(pt.x - b.minX), -1, 0, 0],
+        [Math.abs(pt.x - b.maxX), 1, 0, 0],
+        [Math.abs(pt.y - b.maxY), 0, 1, 0],
+        [Math.abs(pt.z - b.minZ), 0, 0, -1],
+        [Math.abs(pt.z - b.maxZ), 0, 0, 1],
+      ];
+      let m = 1e9;
+      for (const q of ds) if (q[0] < m) (m = q[0]), n.set(q[1], q[2], q[3]);
+      this.fx.dust(pt, n, 5);
+      this.fx.sparks(pt, n, 3);
+      this.fx.decal(pt, n, 0.035, 0x0e0e0e);
+    } else if (bestT >= 119) {
+      pt.copy(o).addScaledVector(d, 60);
+    }
+    if (shooter !== this.player || bestT > 3) this.fx.tracer(muzzle, pt);
+  }
+
+  // =============== damage ===============
+  private damageActor(v: Actor, reg: HitRegion, point: THREE.Vector3, dir: THREE.Vector3, shooter: Actor | null) {
+    const isP = v === this.player;
+    const region = reg.region;
+    this.fx.blood(point, dir, region === 'head' ? 16 : 9);
+    if (!v.alive) {
+      v.ragdoll?.impulse(reg.part, dir.clone().multiplyScalar(14), point);
+      return;
+    }
+    const byKbr = shooter && (shooter.faction === 'kbr' || shooter.faction === 'player');
+    if (byKbr && v.surrendered && !v.cuffed) this.stats.excess++;
+    if (byKbr && v.faction === 'hostage') this.stats.friendly++;
+    let kill = false;
+    switch (region) {
+      case 'head': {
+        if (Math.random() < (isP ? 0.8 : 0.93)) kill = true;
+        else {
+          v.vitality -= 55;
+          v.morale = 0;
+          if (isP) this.ps.concuss = 10;
+        }
+        break;
+      }
+      case 'torso':
+        v.vitality -= 46 + Math.random() * 14;
+        v.bleed += 1.0;
+        v.torsoHit++;
+        v.morale -= 45;
+        break;
+      case 'armL':
+      case 'armR':
+        v.vitality -= 22;
+        v.bleed += 0.4;
+        v.armHit++;
+        v.morale -= 35;
+        if (!isP && v.weapon && Math.random() < 0.55) this.dropWeapon(v);
+        break;
+      default:
+        v.vitality -= 26;
+        v.bleed += 0.5;
+        v.legHit++;
+        v.limpSide = region === 'legL' ? 0 : 1;
+        v.morale -= 50;
+        if (isP) {
+          this.ps.down = true;
+          this.ps.wantDrawn = this.ps.wantDrawn;
+        } else if (v.faction !== 'coord' || true) {
+          if (Math.random() < 0.6 || v.legHit >= 2) {
+            v.downed = true;
+            this.dropWeapon(v);
+            this.startRagdoll(v, dir, reg.part, point, 22);
+          } else v.limp = 1;
+        }
+    }
+    if (isP) {
+      const p = this.ps;
+      p.hitFlash = 1;
+      p.trauma = Math.min(1, p.trauma + (region === 'head' ? 1 : 0.7));
+      p.kickP += (Math.random() - 0.3) * 0.07;
+      p.kickY += (Math.random() - 0.5) * 0.09;
+      p.cuff = null;
+      if (region === 'head' && !kill) p.trauma = 1;
+    }
+    if (v.vitality <= 0) kill = true;
+    if (kill) this.killActor(v, dir, reg, point, shooter);
+    else if (v.faction === 'crim' && v.morale < 28) this.surrender(v);
+  }
+
+  private startRagdoll(a: Actor, dir: THREE.Vector3, part: string, point: THREE.Vector3, force: number) {
+    if (a.ragdoll) return;
+    a.rig.root.updateMatrixWorld(true);
+    a.ragdoll = new Ragdoll(this.phys, a.rig, this.holder, a.vel);
+    a.ragdoll.impulse(part, dir.clone().multiplyScalar(force), point);
+    if (a.weapon && !a.intent.weapon) a.weapon.model.group.visible = false;
+    this.refreshOutline();
+  }
+
+  dropWeapon(a: Actor) {
+    const w = a.weapon;
+    if (!w) return;
+    a.weapon = null;
+    const g = w.model.group;
+    g.visible = true;
+    w.model.flash.visible = false;
+    g.updateMatrixWorld(true);
+    const pos = g.getWorldPosition(V());
+    const q = g.getWorldQuaternion(new THREE.Quaternion());
+    this.phys.addProp(g, V(0.03, 0.06, 0.12), pos.add(V(0, 0.05, 0)), q, V((Math.random() - 0.5) * 1.5, 1.2, (Math.random() - 0.5) * 1.5), V(Math.random() * 6, Math.random() * 6, Math.random() * 6));
+    if (a === this.player) a.weapon = null;
+    this.refreshOutline();
+  }
+
+  surrender(a: Actor) {
+    if (a.surrendered || !a.alive) return;
+    a.surrendered = true;
+    a.target = null;
+    this.dropWeapon(a);
+    if (Math.random() < 0.6) this.say(a.name, 'Не стреляйте! Сдаюсь!');
+  }
+
+  cuff(t: Actor, by: Actor | null) {
+    if (t.cuffed || !t.alive) return;
+    t.cuffed = true;
+    if (t.faction === 'crim') {
+      t.surrendered = true;
+      this.stats.crimArrested++;
+      this.dropWeapon(t);
+    }
+    void by;
+    this.checkMission();
+  }
+
+  private killActor(v: Actor, dir: THREE.Vector3, reg: HitRegion | null, point: THREE.Vector3, shooter: Actor | null) {
+    if (!v.alive) return;
+    v.alive = false;
+    v.vitality = 0;
+    const wasDown = !!v.ragdoll;
+    if (v === this.player) {
+      this.dropWeapon(v);
+    } else this.dropWeapon(v);
+    if (!wasDown) this.startRagdoll(v, dir, reg ? reg.part : 'chest', point, reg ? (reg.region === 'head' ? 40 : 55) : 8);
+    else v.ragdoll!.impulse(reg ? reg.part : 'chest', dir.clone().multiplyScalar(30), point);
+    const byKbr = shooter && (shooter.faction === 'kbr' || shooter.faction === 'player');
+    if (v.faction === 'crim') {
+      if (byKbr || !shooter) this.stats.crimKilled++;
+      else this.stats.crimKilled++;
+    } else if (v.faction === 'kbr') this.stats.agentsLost++;
+    else if (v.faction === 'hostage') {
+      this.stats.hostKilled++;
+      if (byKbr && this.failT < 0) this.failT = 2.5;
+    }
+    // morale: nearby criminals witness the death
+    for (const a of this.actors) {
+      if (a.faction !== 'crim' || !a.active || a.surrendered || a === v) continue;
+      const d = Math.hypot(a.pos.x - v.pos.x, a.pos.z - v.pos.z);
+      if (d < 13) a.morale -= v.faction === 'crim' ? 32 : 8;
+    }
+    if (v === this.player) this.onPlayerDeath(dir);
+    this.refreshOutline();
+    this.checkMission();
+  }
+
+  private onPlayerDeath(dir: THREE.Vector3) {
+    void dir;
+    const p = this.ps;
+    this.mode = 'dead';
+    p.deadT = 0;
+    p.eDown = false;
+    this.closeWheel(false);
+    p.cuff = null;
+    this.interact = null;
+    // camera stays attached to the head
+    const r = this.player.ragdoll!;
+    const hp = V();
+    const hq = new THREE.Quaternion();
+    r.headState(hp, hq);
+    const inv = hq.clone().invert();
+    p.deadOffQ.copy(inv).multiply(this.camQuat);
+    p.deadOffP.copy(this.camPos).sub(hp).applyQuaternion(inv);
+    ui.set({ prompt: null, markers: [], crosshair: false, hint: false, dialog: null, letterbox: 0 });
+  }
+
+  // =============== rules / hud ===============
+  private checkMission() {
+    if (this.ended || this.mode === 'dead') return;
+    let crimsOk = true;
+    let hostOk = true;
+    for (const a of this.actors) {
+      if (a.faction === 'crim' && a.alive && !a.cuffed) crimsOk = false;
+      if (a.faction === 'hostage' && a.alive && !a.safe) hostOk = false;
+    }
+    this.stats.hostSaved = this.actors.filter((a) => a.faction === 'hostage' && a.alive && a.safe).length;
+    if (crimsOk && hostOk) this.endMission(true, 'Объект зачищен. Все заложники эвакуированы.');
+  }
+
+  private endMission(success: boolean, note: string) {
+    if (this.ended) return;
+    this.ended = true;
+    this.endT = 0;
+    this.endNote = note;
+    this.endSuccess = success;
+    this.say('Координатор', success ? 'Операция завершена.' : 'Операция провалена.');
+  }
+  private endNote = '';
+  private endSuccess = false;
+
+  private fmtTime(s: number) {
+    const m = Math.floor(s / 60);
+    const ss = Math.floor(s % 60);
+    return `${String(m).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+  }
+
+  private showReport(success: boolean, title: string, note: string) {
+    const s = this.stats;
+    const crimTotal = this.nCrim;
+    const rows: [string, string][] = [
+      ['Время операции', this.fmtTime(this.time - s.start)],
+      ['Преступники нейтрализованы', `${s.crimArrested + s.crimKilled} из ${crimTotal}`],
+      ['— задержаны', String(s.crimArrested)],
+      ['— ликвидированы', String(s.crimKilled)],
+      ['Заложники эвакуированы', `${this.actors.filter((a) => a.faction === 'hostage' && a.alive && a.safe).length} из ${this.nHost}`],
+      ['Заложники погибли', String(s.hostKilled)],
+      ['Потери отряда', String(s.agentsLost + (this.player.alive ? 0 : 1))],
+      ['Огонь по гражданским', String(s.friendly)],
+      ['Избыточная сила', String(s.excess)],
+      ['Выстрелов / попаданий', `${s.shots} / ${s.hits}`],
+    ];
+    if (document.pointerLockElement) document.exitPointerLock();
+    ui.set({ screen: 'report', report: { success, title, note, rows }, prompt: null, markers: [], wheel: null, dialog: null, hint: false, subtitle: null });
+  }
+
+  private updateRules(dt: number, dtReal: number) {
+    this.checkT += dtReal;
+    if (this.checkT > 0.6 && !this.ended) {
+      this.checkT = 0;
+      this.checkMission();
+    }
+    if (this.failT >= 0 && !this.ended) {
+      this.failT -= dtReal;
+      if (this.failT < 0) this.endMission(false, 'Гражданский погиб от огня КБР. Операция провалена.');
+    }
+    if (this.ended && this.mode !== 'dead') {
+      this.endT += dtReal;
+      ui.set({ black: smooth((this.endT - 1.5) / 1.6) });
+      if (this.endT > 3.4) {
+        this.mode = 'dead';
+        this.ps.deadT = 99;
+        this.showReport(this.endSuccess, this.endSuccess ? 'ОПЕРАЦИЯ ЗАВЕРШЕНА' : 'ОПЕРАЦИЯ ПРОВАЛЕНА', this.endNote);
+      }
+    }
+    // dead sequence
+    if (this.mode === 'dead' && !this.ended) {
+      const p = this.ps;
+      p.deadT += dtReal;
+      this.engine.fx.fade.value = smooth((p.deadT - 1.6) / 3.2);
+      if (p.deadT > 6 && ui.get().screen !== 'report') {
+        this.showReport(false, 'КОМАНДИР ПОГИБ', 'Силбон выбыл из строя. Операция прервана.');
+      }
+    }
+    void dt;
+  }
+
+  private updateHud(dtReal: number) {
+    if (this.subT > 0) {
+      this.subT -= dtReal;
+      if (this.subT <= 0) ui.set({ subtitle: null });
+    }
+    if (this.hintT > 0) {
+      this.hintT -= dtReal;
+      if (this.hintT <= 0) ui.set({ hint: false });
+    }
+    const p = this.ps;
+    if (this.mode === 'play') {
+      let prompt: string | null = null;
+      let progress = 0;
+      const it = this.interact;
+      if (p.cuff) {
+        prompt = 'Связывание…';
+        progress = p.cuff.t / 1.8;
+      } else if (it && !p.wheelOpen) {
+        prompt = it.type === 'talk' ? 'E — поговорить' : it.type === 'order' ? 'Удерживать E — приказы' : it.actor.faction === 'hostage' ? 'E — надеть стяжки' : 'E — надеть наручники';
+        if (it.type === 'order' && p.eDown) progress = Math.min(1, p.eT / 0.4);
+      }
+      ui.set({ prompt, progress, crosshair: p.drawn > 0.9 && p.aim < 0.3 && !p.cuff });
+      // markers
+      const markers: Marker[] = [];
+      const cam = this.engine.camera;
+      const proj = (pos: THREE.Vector3) => {
+        const v = pos.clone().project(cam);
+        if (v.z > 1 || Math.abs(v.x) > 1.05 || Math.abs(v.y) > 1.05) return null;
+        return { x: (v.x * 0.5 + 0.5) * window.innerWidth, y: (-v.y * 0.5 + 0.5) * window.innerHeight };
+      };
+      const coord = this.actors.find((a) => a.faction === 'coord');
+      if (coord && !this.briefed) {
+        const d = Math.hypot(coord.pos.x - this.player.pos.x, coord.pos.z - this.player.pos.z);
+        const s = proj(V(coord.pos.x, 2.15, coord.pos.z));
+        if (s) markers.push({ id: 'coord', x: s.x, y: s.y, label: 'КООРДИНАТОР', sub: `${Math.round(d)} м`, kind: 'coord', opacity: d < 3 ? 0.35 : 1 });
+      }
+      if (this.briefed || true) {
+        for (const e of this.world.entrances) {
+          const d = Math.hypot(e.door.x - this.player.pos.x, e.door.z - this.player.pos.z);
+          const s = proj(V(e.door.x, 3.3, e.door.z));
+          if (s && d > 3) markers.push({ id: 'e' + e.id, x: s.x, y: s.y, label: `ВХОД ${e.id}`, sub: `${Math.round(d)} м`, kind: 'entrance', opacity: this.briefed ? 0.8 : 0.45 });
+        }
+      }
+      ui.set({ markers });
+    } else if (this.mode !== 'dialog') {
+      if (ui.get().markers.length) ui.set({ markers: [] });
+      if (ui.get().prompt) ui.set({ prompt: null });
+    }
+  }
+
+  // =============== camera ===============
+  private updateCamera(dt: number, dtReal: number) {
+    const cam = this.engine.camera;
+    const p = this.ps;
+    const a = this.player;
+    const w = this.world;
+    const fxu = this.engine.fx;
+    let fov = this.settings.fov;
+    const euler = new THREE.Euler(0, 0, 0, 'YXZ');
+    if (this.mode === 'menu') {
+      const f = w.menuFocus;
+      const t = this.time * 0.07 + 0.6;
+      const R = 11 + Math.sin(t * 0.8) * 1.5;
+      this.camPos.set(f.x - 2 + Math.sin(t) * R, 3.6 + Math.sin(t * 0.6) * 0.6, f.z + Math.cos(t) * R);
+      _m4.lookAt(this.camPos, _a.set(f.x - 2, 1.3, f.z), V(0, 1, 0));
+      this.camQuat.setFromRotationMatrix(_m4);
+      fov = 58;
+      this.engine.focus.copy(f);
+    } else if (this.mode === 'dead' && a.ragdoll) {
+      const hp = V();
+      const hq = new THREE.Quaternion();
+      a.ragdoll.headState(hp, hq);
+      this.camPos.copy(p.deadOffP).applyQuaternion(hq).add(hp);
+      this.camQuat.copy(hq).multiply(p.deadOffQ);
+      this.engine.focus.copy(a.pos);
+    } else {
+      // first person
+      a.rig.headWorld(_a);
+      this.camPos.set(_a.x - Math.sin(p.yaw) * 0.1, _a.y + 0.045, _a.z - Math.cos(p.yaw) * 0.1);
+      const tr = p.trauma * p.trauma;
+      const t = this.time;
+      const shP = (Math.sin(t * 31) + Math.sin(t * 47 + 1)) * 0.5 * tr * 0.05;
+      const shY = (Math.sin(t * 29 + 2) + Math.sin(t * 53)) * 0.5 * tr * 0.05;
+      const lack = clamp(1 - a.vitality / 100, 0, 1);
+      const breath = Math.sin(t * (1.3 + lack * 2.6)) * (0.0035 + lack * 0.012);
+      euler.set(p.pitch + p.kickP + shP + breath, p.yaw + p.kickY + shY, Math.sin(t * 37) * tr * 0.04 + (p.concuss > 0 ? Math.sin(t * 0.9) * 0.03 : 0));
+      this.camQuat.setFromEuler(euler);
+      fov -= p.aim * smooth(p.drawn) * 9;
+      this.engine.focus.copy(a.pos);
+    }
+    // cinematic blend
+    if (this.mode === 'dialog') {
+      const c = this.actors.find((x) => x.faction === 'coord')!;
+      const head = V(c.pos.x, 1.66, c.pos.z);
+      const fwd = V(Math.sin(c.yaw), 0, Math.cos(c.yaw));
+      const right = V(Math.cos(c.yaw), 0, -Math.sin(c.yaw));
+      this.cine.pos.copy(head).addScaledVector(fwd, 1.5).addScaledVector(right, 0.45);
+      this.cine.pos.y -= 0.02;
+      _m4.lookAt(this.cine.pos, _a.copy(head).addScaledVector(right, 0.06).add(V(0, -0.08, 0)), V(0, 1, 0));
+      this.cine.quat.setFromRotationMatrix(_m4);
+      this.cine.fov = 38;
+      this.cine.blend = damp(this.cine.blend, 1, 3.2, dtReal);
+    } else if (this.mode !== 'intro') {
+      this.cine.blend = damp(this.cine.blend, 0, 3.2, dtReal);
+      if (this.cine.blend < 0.002) this.cine.blend = 0;
+    }
+    const b = this.mode === 'menu' ? 0 : this.cine.blend;
+    if (b > 0.001) {
+      cam.position.lerpVectors(this.camPos, this.cine.pos, b);
+      cam.quaternion.slerpQuaternions(this.camQuat, this.cine.quat, b);
+      fov = lerp(fov, this.cine.fov, b);
+      if (this.mode === 'intro') this.engine.focus.set(0, 0, 0);
+    } else {
+      cam.position.copy(this.camPos);
+      cam.quaternion.copy(this.camQuat);
+    }
+    if (Math.abs(cam.fov - fov) > 0.01) {
+      cam.fov = damp(cam.fov, fov, 14, dtReal);
+      cam.updateProjectionMatrix();
+    }
+    // screen effects
+    if (this.mode === 'play' || this.mode === 'dialog' || this.mode === 'dead') {
+      const lack = clamp(1 - a.vitality / 100, 0, 1);
+      p.hitFlash = Math.max(0, p.hitFlash - dt * 1.6);
+      p.trauma = Math.max(0, p.trauma - dt * 0.9);
+      p.concuss = Math.max(0, p.concuss - dt);
+      const cz = clamp(p.concuss / 3, 0, 1);
+      const pulse = 0.85 + 0.15 * Math.sin(this.time * (2 + lack * 3));
+      const alive = a.alive ? 1 : 0.6;
+      fxu.aberration.value = p.hitFlash * 0.03 + cz * 0.013 + lack * 0.005;
+      fxu.tunnel.value = (clamp((lack - 0.18) * 1.25, 0, 0.92) * pulse + p.hitFlash * 0.22 + cz * 0.5) * alive;
+      fxu.ghost.value = cz;
+      fxu.desat.value = lack * 0.6 + cz * 0.4;
+      fxu.redTint.value = lack * 0.8 + p.hitFlash * 0.45;
+      fxu.vignette.value = 0.2 + lack * 0.3;
+    } else {
+      fxu.aberration.value = 0;
+      fxu.tunnel.value = 0;
+      fxu.ghost.value = 0;
+      fxu.desat.value = 0;
+      fxu.redTint.value = 0;
+      fxu.vignette.value = 0.18;
+      p.hitFlash = p.trauma = 0;
+    }
+    if (this.mode === 'menu' || this.mode === 'intro') fxu.fade.value = 0;
+  }
+}
+
+function plural(n: number, one: string, few: string, many: string) {
+  const m10 = n % 10;
+  const m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return one;
+  if (m10 >= 2 && m10 <= 4 && (m100 < 10 || m100 >= 20)) return few;
+  return many;
+}
