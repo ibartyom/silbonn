@@ -1,17 +1,19 @@
 import * as THREE from 'three';
 import { Engine } from './engine';
-import { World, type Entrance, type Room } from './world';
+import { World, FLOOR_H, type Entrance, type Room } from './world';
 import { Physics, Ragdoll } from './physics';
 import { Effects } from './effects';
-import { Actor, type GameApi, type Faction } from './actor';
+import { Actor, type GameApi, type Faction, type Archetype } from './actor';
 import { AI } from './ai';
 import { Rig, randomLook, type HitRegion } from './rig';
 import { WeaponInstance } from './weapons';
 import { ui, type Seg, type Settings, type Marker } from './store';
-import { Rng, clamp, damp, dampAngle, lerp, smooth, rayBox, raySeg, pushCircle } from './util';
+import { Rng, clamp, damp, dampAngle, angDiff, lerp, smooth, rayBox, raySeg, pushCircle } from './util';
 
 const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
 const RELOAD_T = 2.3;
+/** vertical tolerance for stepping onto a kerb / stair step */
+const STEP_LIP = 0.34;
 const CALLSIGNS = ['Альфа', 'Браво', 'Чарли', 'Дельта', 'Эхо'];
 
 type Interact = { type: 'talk' | 'order' | 'cuff'; actor: Actor; d: number };
@@ -95,6 +97,11 @@ export class Game implements GameApi {
     deadOffP: V(),
     suppress: 0,
     sway: 0,
+    layer: 0,
+    yOff: 0,
+    vy: 0,
+    grounded: true,
+    floor: 0,
   };
 
   constructor(public canvas: HTMLCanvasElement) {
@@ -165,12 +172,13 @@ export class Game implements GameApi {
     // player
     const pa = this.makeActor('player', 'player', w.spawn.clone(), Math.PI);
     pa.name = 'Силбон';
+    pa.layer = 0;
     this.player = pa;
     this.pw = new WeaponInstance('glock');
     this.pw.model.group.visible = false;
     this.engine.scene.add(this.pw.model.group);
     pa.weapon = this.pw;
-    Object.assign(this.ps, { yaw: 0, pitch: 0, drawn: 0, wantDrawn: false, aim: 0, reloadT: -1, magDropped: false, down: false, trauma: 0, hitFlash: 0, concuss: 0, kickP: 0, kickY: 0, eDown: false, cuff: null, wheelOpen: false, deadT: 0, suppress: 0 });
+    Object.assign(this.ps, { yaw: 0, pitch: 0, drawn: 0, wantDrawn: false, aim: 0, reloadT: -1, magDropped: false, down: false, trauma: 0, hitFlash: 0, concuss: 0, kickP: 0, kickY: 0, eDown: false, cuff: null, wheelOpen: false, deadT: 0, suppress: 0, layer: 0, yOff: 0, vy: 0, grounded: true, floor: 0 });
 
     // squad
     const n = this.settings.agents;
@@ -187,24 +195,48 @@ export class Game implements GameApi {
     c.name = 'Координатор';
     c.yaw = c.yawGoal = Math.atan2(w.spawn.x - c.pos.x, w.spawn.z - c.pos.z);
 
-    // balance
-    const rooms = w.rooms.filter((r) => r.type !== 'corridor');
-    const base = rooms.length * 0.5 + w.area / 220;
-    const k = 0.65 + 0.12 * this.settings.agents;
-    this.nCrim = clamp(Math.round(base * k), 2, 9);
-    this.nHost = clamp(Math.round(rooms.length * 0.3 + rng.range(0, 1.5)), 1, 6);
+    // balance — scales with floors, not just area
+    const rooms = w.rooms.filter((r) => r.spawnable);
+    const base = rooms.length * 0.42 + (w.area * w.floors) / 420;
+    const k = 0.62 + 0.1 * this.settings.agents;
+    this.nCrim = clamp(Math.round(base * k), 3, 13);
+    this.nHost = clamp(Math.round(rooms.length * 0.26 + rng.range(0, 1.5)), 1, 7);
     const order = rng.shuffle([...rooms]);
-    const crimRooms = order.slice(0, Math.max(2, Math.ceil(this.nCrim / 1.6)));
+    // seed the ground floor with the sentries, upper floors hold the rest
+    const byFloor: Room[][] = [];
+    for (let l = 0; l < w.floors; l++) byFloor.push(order.filter((r) => r.layer === l));
+    const crimRooms: Room[] = [];
+    for (let l = 0; l < w.floors; l++) {
+      const pool = byFloor[l];
+      if (!pool.length) continue;
+      const take = Math.max(1, Math.round((this.nCrim / w.floors) * 0.85));
+      crimRooms.push(...pool.slice(0, Math.min(take, pool.length)));
+    }
+    if (!crimRooms.length) crimRooms.push(...order.slice(0, 1));
+    const arch: Archetype[] = ['fighter', 'tactician', 'unstable', 'coward'];
     for (let i = 0; i < this.nCrim; i++) {
       const r = crimRooms[i % crimRooms.length];
       const pt = w.freePoint(r, rng, 0.9) ?? r.center.clone();
       const a = this.makeActor('crim', 'crim', pt, rng.range(0, Math.PI * 2));
       a.name = `Преступник ${i + 1}`;
       a.home = r;
-      a.morale = [70, 85, 100][this.difficulty] + rng.range(-10, 15);
-      a.weapon = rng.chance(0.7) ? new WeaponInstance('glock', 0x3a3a3c) : new WeaponInstance('smg');
+      a.layer = r.layer;
+      a.pos.y = r.layer * FLOOR_H;
+      // archetype roll: a floor usually has one aggressive anchor and one nervous wreck
+      a.archetype = i === 0 ? 'fighter' : i === 1 ? 'tactician' : rng.pick(arch);
+      const brave = a.archetype === 'fighter' ? 18 : a.archetype === 'coward' ? -18 : a.archetype === 'tactician' ? 8 : 0;
+      a.morale = clamp([68, 84, 98][this.difficulty] + brave + rng.range(-8, 12), 10, 100);
+      a.weapon = rng.chance(0.66) ? new WeaponInstance('glock', 0x3a3a3c) : new WeaponInstance('smg');
       a.weapon.model.group.visible = false;
       this.engine.scene.add(a.weapon.model.group);
+      // every armed criminal carries a backup — some will try the false surrender
+      if (a.archetype !== 'coward' || rng.chance(0.4)) {
+        a.sidearm = new WeaponInstance('glock', 0x2a2b2d);
+        a.sidearm.model.group.visible = false;
+        this.engine.scene.add(a.sidearm.model.group);
+      }
+      a.falseSurrenderRoll = a.archetype === 'coward' ? 0.04 : a.archetype === 'unstable' ? 0.22 : rng.chance(0.5) ? 0.16 : 0.09;
+      a.state = 'patrol';
     }
     for (let i = 0; i < this.nHost; i++) {
       const withCrims = rng.chance(0.65);
@@ -213,6 +245,8 @@ export class Game implements GameApi {
       const a = this.makeActor('hostage', 'civ', pt, rng.range(0, Math.PI * 2));
       a.name = `Заложник ${i + 1}`;
       a.home = r;
+      a.layer = r.layer;
+      a.pos.y = r.layer * FLOOR_H;
     }
     this.refreshOutline();
     ui.set({ markers: [], prompt: null, dialog: null, wheel: null, subtitle: null, letterbox: 0, report: null });
@@ -222,6 +256,7 @@ export class Game implements GameApi {
     const rig = new Rig(randomLook(kind, this.rng), this.holder);
     const a = new Actor(faction, rig);
     a.pos.copy(pos);
+    a.layer = Math.round(pos.y / FLOOR_H);
     a.yaw = a.yawGoal = yaw;
     rig.root.position.copy(pos);
     rig.root.rotation.y = yaw;
@@ -520,6 +555,7 @@ export class Game implements GameApi {
       const dx = a.pos.x - p.pos.x;
       const dz = a.pos.z - p.pos.z;
       const d = Math.hypot(dx, dz);
+      if (Math.abs(a.groundY - p.groundY) > 1.4) continue;
       if (d > 2.5 || d < 0.01) continue;
       if ((dx * fx + dz * fz) / d < 0.45) continue;
       if (!best || d < best.d) best = { type, actor: a, d };
@@ -541,7 +577,19 @@ export class Game implements GameApi {
     p.wheelAgent = agent;
     p.wheelX = p.wheelY = 0;
     p.wheelSel = -1;
-    p.wheelItems = ['Следовать за мной', 'Ждать на позиции', ...this.world.entrances.map((e) => `Выдвинуться ко входу ${e.id}`), 'Штурмовать и зачистить комнату', 'Задержать / вывести заложника'];
+    const w = this.world;
+    const floorNo = this.player.layer + 1;
+    p.wheelItems = [
+      'Следовать за мной',
+      'Ждать на позиции',
+      ...w.entrances.map((e) => `Выдвинуться ко входу ${e.id}`),
+      'Штурмовать и зачистить комнату',
+      'Задержать / вывести заложника',
+      `Зачистить этаж ${floorNo}`,
+      this.player.layer + 1 < w.floors ? `Подняться на этаж ${floorNo + 1}` : 'Осмотреть крышу',
+      'Держать сектор / лестницу',
+      'Собраться у двери — готовность к штурму',
+    ];
     ui.set({ wheel: { items: p.wheelItems, sel: -1 }, prompt: null });
   }
   private closeWheel(_confirm: boolean) {
@@ -552,11 +600,13 @@ export class Game implements GameApi {
     ui.set({ wheel: null });
   }
 
-  private pickRoom(): Room | null {
+  /** nearest uncleared room; prefers the player's own floor, then the floor above */
+  private pickRoom(maxLayer = 99): Room | null {
     const w = this.world;
     const p = this.player;
     const inside = Math.abs(p.pos.x) < w.hx && Math.abs(p.pos.z) < w.hz;
     const ref = V();
+    let refLayer = p.layer;
     if (inside) ref.set(p.pos.x + Math.sin(p.yaw) * 5, 0, p.pos.z + Math.cos(p.yaw) * 5);
     else {
       let bd = 1e9;
@@ -565,14 +615,17 @@ export class Game implements GameApi {
         if (d < bd) {
           bd = d;
           ref.copy(e.inn);
+          refLayer = 0;
         }
       }
     }
     let best: Room | null = null;
     let bd = 1e9;
     for (const r of w.rooms) {
-      if (r.type === 'corridor' || r.cleared) continue;
-      const d = Math.hypot(r.center.x - ref.x, r.center.z - ref.z);
+      if (r.type === 'corridor' || r.type === 'stair' || r.cleared) continue;
+      if (r.layer > maxLayer) continue;
+      const floorPenalty = Math.abs(r.layer - refLayer) * 14;
+      const d = Math.hypot(r.center.x - ref.x, r.center.z - ref.z) + floorPenalty;
       if (d < bd) {
         bd = d;
         best = r;
@@ -588,6 +641,9 @@ export class Game implements GameApi {
     a.nodT = 0.7;
     a.cuffTarget = null;
     a.cuffT = 0;
+    a.stateT = 0;
+    a.done = false;
+    o.layer = a.layer;
     if (idx === 0) {
       o.type = 'follow';
       this.say(a.name, 'Есть, иду за вами.');
@@ -595,11 +651,13 @@ export class Game implements GameApi {
       o.type = 'hold';
       o.holdPos.copy(a.pos);
       o.holdYaw = a.yaw;
+      o.layer = a.layer;
       this.say(a.name, 'Принял. Жду на позиции.');
     } else if (idx < 2 + nE) {
       const e: Entrance = w.entrances[idx - 2];
       o.type = 'move';
       o.ent = e;
+      o.layer = 0;
       this.say(a.name, `Выдвигаюсь ко входу ${e.id}.`);
     } else if (idx === 2 + nE) {
       const r = this.pickRoom();
@@ -610,10 +668,67 @@ export class Game implements GameApi {
       o.type = 'clear';
       o.room = r;
       o.wpI = 0;
-      this.say(a.name, 'Штурмую и зачищаю помещение.');
-    } else {
+      o.layer = r.layer;
+      this.say(a.name, r.layer === a.layer ? 'Штурмую и зачищаю помещение.' : `Выдвигаюсь на этаж ${r.layer + 1}, штурмую помещение.`);
+    } else if (idx === 3 + nE) {
       o.type = 'detain';
       this.say(a.name, 'Задерживаю подозреваемого.');
+    } else if (idx === 4 + nE) {
+      const l = this.player.layer;
+      const hasRooms = w.roomsOn(l).some((r) => !r.cleared);
+      if (!hasRooms) {
+        this.say(a.name, `Этаж ${l + 1} уже чист.`);
+        return;
+      }
+      o.type = 'floor';
+      o.wpI = 0;
+      o.layer = l;
+      this.say(a.name, `Зачищаю этаж ${l + 1}.`);
+    } else if (idx === 5 + nE) {
+      const next = this.player.layer + 1;
+      const core = w.stairUp(this.player.layer);
+      if (next >= w.floors || !core) {
+        o.type = 'floor';
+        o.wpI = 0;
+        o.layer = w.floors - 1;
+        this.say(a.name, w.floors > 1 ? 'Выше этажей нет. Работаю по верхнему.' : 'Здание одноэтажное. Зачищаю этаж.');
+        return;
+      }
+      o.type = 'up';
+      o.stair = w.nav.stairs.indexOf(core);
+      o.layer = next;
+      o.wpI = 0;
+      this.say(a.name, `Поднимаюсь на этаж ${next + 1}.`);
+    } else if (idx === 6 + nE) {
+      // hold the stair mouth of the nearest core on this floor
+      const cores = w.nav.stairs.filter((c) => c.from === a.layer || c.to === a.layer);
+      let core = cores[0] ?? null;
+      let bd = 1e9;
+      for (const c of cores) {
+        const foot = w.stairFoot(c);
+        const d = Math.hypot(foot.x - a.pos.x, foot.z - a.pos.z);
+        if (d < bd) {
+          bd = d;
+          core = c;
+        }
+      }
+      if (!core) {
+        o.type = 'hold';
+        o.holdPos.copy(a.pos);
+        o.holdYaw = a.yaw;
+        o.layer = a.layer;
+        this.say(a.name, 'Лестниц нет. Держу сектор здесь.');
+        return;
+      }
+      o.type = 'guard';
+      o.stair = w.nav.stairs.indexOf(core);
+      o.layer = a.layer;
+      this.say(a.name, 'Держу лестницу. Сектор перекрыт.');
+    } else {
+      o.type = 'stack';
+      o.ent = w.entrances[0];
+      o.layer = 0;
+      this.say(a.name, 'Собираюсь у двери. Готов к штурму.');
     }
   }
 
@@ -790,18 +905,30 @@ export class Game implements GameApi {
   }
 
   // =============== actors ===============
-  moveActor(a: Actor, wish: THREE.Vector3, dt: number) {
-    a.vel.x = damp(a.vel.x, wish.x, 9, dt);
-    a.vel.z = damp(a.vel.z, wish.z, 9, dt);
+  /**
+   * Horizontal movement with floor-aware collision. Only colliders whose Y
+   * span intersects the body volume of the actor's floor are pushed against,
+   * so props on floor 1 never shove someone walking on floor 0.
+   * The player additionally walks the visible stair ramps: the support
+   * height is sampled from the same step boxes the geometry uses.
+   */
+  moveActor(a: Actor, wish: THREE.Vector3, dt: number, eta = 1) {
+    a.vel.x = damp(a.vel.x, wish.x, 9, dt * eta);
+    a.vel.z = damp(a.vel.z, wish.z, 9, dt * eta);
     a.pos.x += a.vel.x * dt;
     a.pos.z += a.vel.z * dt;
+    const feet = a.groundY;
     for (const b of this.world.colliders) {
-      if (b.minY > 1.0) continue;
+      // nothing that lies entirely below a step or entirely above the head
+      // may push the body: this is what lets actors share a footprint across
+      // floors without shoving each other through the slab
+      if (b.maxY <= feet + STEP_LIP || b.minY >= feet + 1.72) continue;
       if (a.pos.x < b.minX - 0.4 || a.pos.x > b.maxX + 0.4 || a.pos.z < b.minZ - 0.4 || a.pos.z > b.maxZ + 0.4) continue;
       pushCircle(a.pos, 0.28, b);
     }
     for (const o of this.actors) {
       if (o === a || !o.active) continue;
+      if (Math.abs(o.groundY - feet) > 1.1) continue;
       const dx = a.pos.x - o.pos.x;
       const dz = a.pos.z - o.pos.z;
       const d2 = dx * dx + dz * dz;
@@ -811,6 +938,74 @@ export class Game implements GameApi {
         a.pos.x += (dx / d) * push;
         a.pos.z += (dz / d) * push;
       }
+    }
+    if (a === this.player) this.playerVertical(a, dt);
+  }
+
+  /** walkable surface tracing + gravity for the commander */
+  private playerVertical(a: Actor, dt: number) {
+    const p = this.ps;
+    if (a.ragdoll || p.down) return;
+    const eyeY = a.pos.y + 1.6;
+    const surf = this.world.surfaceAt(a.pos.x, a.pos.z, eyeY);
+    const feet = a.pos.y;
+    if (surf.y >= feet - 0.05 || (p.vy <= 0 && surf.y > feet - 0.55 && surf.y < feet + 0.55)) {
+      // snap up / down to the support height
+      if (surf.y > feet + 0.001) {
+        a.pos.y = Math.min(surf.y, feet + Math.max(0.35, 6 * dt));
+        p.vy = 0;
+      } else if (surf.y < feet - 0.001) {
+        const drop = feet - surf.y;
+        if (drop < 0.62) {
+          a.pos.y = surf.y;
+          p.vy = 0;
+          p.grounded = true;
+        } else {
+          p.vy -= 22 * dt;
+          a.pos.y += p.vy * dt;
+          p.grounded = false;
+          if (a.pos.y <= surf.y) {
+            a.pos.y = surf.y;
+            p.vy = 0;
+            p.grounded = true;
+          }
+        }
+      } else {
+        p.vy = 0;
+        p.grounded = true;
+      }
+    } else {
+      p.vy -= 22 * dt;
+      a.pos.y += p.vy * dt;
+      p.grounded = false;
+      if (a.pos.y <= surf.y) {
+        a.pos.y = surf.y;
+        p.vy = 0;
+        p.grounded = true;
+      }
+    }
+    // falling out of a stair well or a hole is lethal-ish: clamp to the street
+    if (a.pos.y < 0) a.pos.y = 0;
+    /*
+     * The commander's layer flips only once he is most of the way up a flight,
+     * and yOff absorbs the remainder so groundY always equals the exact foot
+     * height. Without this the rig would snap to the storey plane mid-stair
+     * and enemies would aim a storey above or below the actual body.
+     */
+    a.layer = clamp(Math.floor((a.pos.y + 0.9) / FLOOR_H), 0, this.world.floors - 1);
+    a.yOff = a.pos.y - a.layer * FLOOR_H;
+    p.layer = a.layer;
+    p.yOff = a.yOff;
+    if (p.vy < -9) {
+      // hard landing: stagger and damage
+      const dmg = Math.min(30, (-p.vy - 9) * 5);
+      if (dmg > 2) {
+        p.trauma = Math.min(1, p.trauma + dmg / 40);
+        a.vitality -= dmg;
+        p.hitFlash = Math.min(1, dmg / 30);
+        if (a.vitality <= 0) this.killActor(a, V(0, -1, 0), null, a.pos, null);
+      }
+      p.vy = 0;
     }
   }
 
@@ -849,9 +1044,17 @@ export class Game implements GameApi {
         if (a.limp > 0) it.hunch = Math.max(it.hunch, 0.2);
         if (a.torsoHit && it.hunch < 0.3 && a.faction !== 'hostage') it.hunch = 0.3;
       }
-      a.rig.root.position.copy(a.pos);
+      if (a === this.player) {
+        // the commander's pos.y already is his foot height (stairs, falls)
+        a.yOff = a.pos.y - a.layer * FLOOR_H;
+      } else {
+        a.pos.y = a.groundY;
+      }
+      const feetY = a === this.player ? a.pos.y : a.groundY;
+      a.rig.root.position.set(a.pos.x, feetY, a.pos.z);
       a.rig.root.rotation.y = a.yaw;
-      a.rig.update(dt, it);
+      const far = Math.abs(a.pos.x - this.camPos.x) + Math.abs(a.pos.z - this.camPos.z) + Math.abs(a.groundY - this.camPos.y) > 34;
+      if (!far || a.ragdoll) a.rig.update(dt, it);
       if (w && !it.weapon) w.model.group.visible = false;
       // reset per-frame intent
       it.hands = 'down';
@@ -885,20 +1088,63 @@ export class Game implements GameApi {
     return true;
   }
 
+  /**
+   * Sound propagation across floors. Distance is measured in 3D with the
+   * slab between floors acting as a strong attenuator: a gunshot in the
+   * lobby reaches the staircase next to it at full strength but only 45% of
+   * its radius on the floor above, which is exactly what makes upper-floor
+   * guards react to a firefight below without magically knowing the layout.
+   */
+  /**
+   * Cheap "would I have a shot from there" probe for flanking. Ignores the
+   * shooter's current stance and only checks geometry + arc.
+   */
+  canShootFrom(a: Actor, x: number, z: number, layer: number, t: Actor): boolean {
+    const eyeY = layer * FLOOR_H + 1.5;
+    const tx = t.pos.x;
+    const tz = t.pos.z;
+    const ty = t.groundY + 1.2;
+    const dx = tx - x;
+    const dz = tz - z;
+    const dy = ty - eyeY;
+    if (Math.hypot(dx, dz) < 0.6) return false;
+    if (Math.abs(dy) > FLOOR_H * 2.1) return false;
+    void a;
+    return this.los(_a.set(x, eyeY, z), _b.set(tx, ty, tz));
+  }
+
   noise(pos: THREE.Vector3, radius: number, src: Actor | null) {
     for (const a of this.actors) {
       if (a === src || !a.active) continue;
       const d = Math.hypot(a.pos.x - pos.x, a.pos.z - pos.z);
-      if (d > radius) continue;
+      const dy = Math.abs(a.groundY + 1.4 - pos.y);
+      let r = radius;
+      if (dy > 1.9) {
+        const floors = dy / FLOOR_H;
+        r *= Math.max(0.32, 0.72 - (floors - 1) * 0.22);
+      }
+      const eff = Math.hypot(d, dy * 0.85);
+      if (eff > r) continue;
       if (a.faction === 'crim') {
         if (a.surrendered || a.cuffed || a.downed) continue;
-        if (!a.target) {
+        if (!a.target && a.state !== 'falseSurrender') {
           a.alertT = 8;
-          a.alertPos = pos.clone();
-          a.morale -= radius > 20 ? 4 : 0.5;
-          if (!a.coverPos && Math.random() < 0.7) a.coverPos = this.ai.findCover(a, pos);
+          a.alertPos = new THREE.Vector3(pos.x, 0, pos.z);
+          a.morale -= eff < 8 ? 0.5 : radius > 22 ? 3.5 : 0.4;
+          if (!a.coverPos && Math.random() < 0.6) {
+            a.coverPos = this.ai.findCover(a, pos);
+            a.coverLayer = a.layer;
+          }
+          // nearby guards come to investigate: alert, from any state except fight
+          if (a.state === 'patrol') a.state = 'alert';
+          if (a.state === 'alert') a.stateT = 0;
         }
       } else if (a.faction === 'hostage' && radius > 20) a.panic = 1;
+      else if (a.faction === 'kbr' && src && src.faction === 'crim' && !a.target) {
+        // agents orient on the noise but never teleport their aim
+        a.alertPos = new THREE.Vector3(pos.x, a.groundY, pos.z);
+        a.alertT = Math.max(a.alertT, 3);
+      }
     }
   }
 
@@ -945,7 +1191,7 @@ export class Game implements GameApi {
     this.fx.flash(muzzle, 50);
     const right = V(-1, 0, 0).transformDirection(g.matrixWorld);
     this.fx.casing(w.model.slide ? w.model.slide.getWorldPosition(V()).addScaledVector(V(0, 0.03, 0.05).transformDirection(g.matrixWorld), 0.5) : muzzle, right, V(0, 1, 0));
-    this.noise(shooter.pos, 45, shooter);
+    this.noise(_c.set(shooter.pos.x, shooter.groundY + 1.2, shooter.pos.z), 45, shooter);
     if (isP) {
       const p = this.ps;
       p.kickP += 0.016 + Math.random() * 0.007;
@@ -961,16 +1207,32 @@ export class Game implements GameApi {
     let hitBox = null as null | (typeof this.world.colliders)[number];
     let hitActor: Actor | null = null;
     let hitReg: HitRegion | null = null;
+    let hitGlass: THREE.Vector3 | null = null;
     for (const b of this.world.colliders) {
       const t = rayBox(o.x, o.y, o.z, d.x, d.y, d.z, b, bestT);
       if (t < bestT) {
         bestT = t;
         hitBox = b;
+        hitGlass = null;
+      }
+    }
+    /*
+     * Bullet glass. Panes are deliberately absent from the collider list so
+     * sight lines and nav stay open through them, but a round still has to
+     * stop: the nearest pane along the ray wins if it is closer than the solid
+     * hit behind it.
+     */
+    for (const b of this.world.glazing) {
+      const t = rayBox(o.x, o.y, o.z, d.x, d.y, d.z, b, bestT);
+      if (t < bestT) {
+        bestT = t;
+        hitBox = null;
+        hitGlass = V().copy(o).addScaledVector(d, t);
       }
     }
     for (const a of this.actors) {
       if (a === shooter) continue;
-      const c = a.ragdoll ? a.ragdoll.pelvisPos(_a) : _a.set(a.pos.x, a.pos.y + 0.9, a.pos.z);
+      const c = a.ragdoll ? a.ragdoll.pelvisPos(_a) : _a.set(a.pos.x, a.groundY + 0.9, a.pos.z);
       const rr = a.ragdoll ? 1.5 : 1.15;
       _b.subVectors(c, o);
       const tp = _b.dot(d);
@@ -995,7 +1257,7 @@ export class Game implements GameApi {
     }
     // suppression of the player
     if (shooter !== this.player && this.player.alive) {
-      _b.set(this.player.pos.x, 1.4, this.player.pos.z).sub(o);
+      _b.set(this.player.pos.x, this.player.groundY + 1.4, this.player.pos.z).sub(o);
       const tp = _b.dot(d);
       if (tp > 0 && tp < bestT + 1) {
         const dd = _c.copy(_b).addScaledVector(d, -tp).length();
@@ -1006,7 +1268,12 @@ export class Game implements GameApi {
       }
     }
     const pt = V().copy(o).addScaledVector(d, bestT);
-    if (hitActor && hitReg) {
+    if (hitGlass) {
+      // spall: a puff of glass dust and a short tracer stop, plus a loud crack
+      this.fx.dust(hitGlass, d.clone().negate(), 6);
+      this.fx.sparks(hitGlass, d.clone().negate(), 4);
+      if (shooter && shooter !== this.player) this.noise(hitGlass, 12, shooter);
+    } else if (hitActor && hitReg) {
       if (shooter === this.player && hitActor.faction === 'crim') this.stats.hits++;
       this.damageActor(hitActor, hitReg, pt, d, shooter);
     } else if (hitBox) {
@@ -1043,6 +1310,26 @@ export class Game implements GameApi {
     if (byKbr && v.surrendered && !v.cuffed) this.stats.excess++;
     if (byKbr && v.faction === 'hostage') this.stats.friendly++;
     let kill = false;
+    // GoreBox-style hit reaction: physical jolt, scream, pain shock, then rage
+    v.hitT = this.time;
+    v.flinchT = 0.35;
+    if (!isP) {
+      const wasNeutral = !v.target;
+      v.shock = Math.min(1.6, v.shock + (region === 'torso' ? 0.9 : region === 'head' ? 1.4 : 0.7));
+      v.screamT = 1.1;
+      if (v.ragdoll) v.ragdoll.impulse(reg.part, dir.clone().multiplyScalar(region === 'head' ? 18 : 9), point);
+      if (v.faction === 'crim' && !v.surrendered) {
+        // being shot at from an unseen direction: turn and fight instead of freezing
+        if (wasNeutral && shooter) {
+          v.target = shooter;
+          v.lastSeenT = this.time;
+          v.lastSeenPos.copy(shooter.pos);
+          if (v.state === 'patrol') v.state = 'fight';
+        }
+        v.morale += v.archetype === 'fighter' ? 6 : v.archetype === 'coward' ? -4 : 2;
+        if (shooter) this.noise(point, 26, shooter);
+      }
+    }
     switch (region) {
       case 'head': {
         if (Math.random() < (isP ? 0.8 : 0.93)) kill = true;
@@ -1057,22 +1344,23 @@ export class Game implements GameApi {
         v.vitality -= 46 + Math.random() * 14;
         v.bleed += 1.0;
         v.torsoHit++;
-        v.morale -= 45;
+        v.morale -= v.archetype === 'fighter' ? 32 : 42;
         break;
       case 'armL':
       case 'armR':
         v.vitality -= 22;
         v.bleed += 0.4;
         v.armHit++;
-        v.morale -= 35;
+        v.morale -= 30;
         if (!isP && v.weapon && Math.random() < 0.55) this.dropWeapon(v);
+        else if (!isP && v.weapon) v.shock = Math.min(1.8, v.shock + 0.4);
         break;
       default:
         v.vitality -= 26;
         v.bleed += 0.5;
         v.legHit++;
         v.limpSide = region === 'legL' ? 0 : 1;
-        v.morale -= 50;
+        v.morale -= 45;
         if (isP) {
           this.ps.down = true;
           this.ps.wantDrawn = this.ps.wantDrawn;
@@ -1095,7 +1383,22 @@ export class Game implements GameApi {
     }
     if (v.vitality <= 0) kill = true;
     if (kill) this.killActor(v, dir, reg, point, shooter);
-    else if (v.faction === 'crim' && v.morale < 28) this.surrender(v);
+    else if (v.faction === 'crim') {
+      // hard surrender gates: real wounds, lost backup or an empty magazine
+      const desperate = v.torsoHit > 0 || v.armHit > 0 || v.legHit > 0 || (v.weapon ? v.weapon.ammo <= 0 : false);
+      if (v.morale < 22 && desperate) this.surrender(v);
+      else if (v.morale < 6) this.surrender(v);
+      else if (!isP && !v.downed && v.morale < 46 && v.archetype !== 'fighter' && v.state === 'fight' && Math.random() < 0.25) {
+        // break and find cover instead of dying in place
+        const cov = this.ai.findCover(v, point);
+        if (cov) {
+          v.coverPos = cov;
+          v.coverLayer = v.layer;
+          v.state = 'reposition';
+          v.stateT = 0;
+        }
+      }
+    }
   }
 
   private startRagdoll(a: Actor, dir: THREE.Vector3, part: string, point: THREE.Vector3, force: number) {
@@ -1123,18 +1426,65 @@ export class Game implements GameApi {
   }
 
   surrender(a: Actor) {
-    if (a.surrendered || !a.alive) return;
+    if (a.surrendered || !a.alive || a.cuffed) return;
+    // some criminals fake it: they keep the sidearm and wait for an opening
+    if (!a.downed && a.sidearm && a.faction === 'crim' && this.canFalseSurrender(a)) {
+      a.surrendered = true;
+      a.target = null;
+      a.state = 'falseSurrender';
+      a.stateT = 0;
+      a.falseT = 0;
+      this.dropWeapon(a);
+      if (Math.random() < 0.7) this.say(a.name, 'Всё, всё! Я сдаюсь, не стреляйте!');
+      return;
+    }
     a.surrendered = true;
+    a.state = 'surrender';
     a.target = null;
     this.dropWeapon(a);
-    if (Math.random() < 0.6) this.say(a.name, 'Не стреляйте! Сдаюсь!');
+    this.dropSidearm(a);
+    if (Math.random() < 0.65) this.say(a.name, Math.random() < 0.5 ? 'Не стреляйте! Сдаюсь!' : 'Я без оружия! Хватит!');
   }
+
+  canFalseSurrender(a: Actor): boolean {
+    if (!a.sidearm || a.downed || a.cuffed) return false;
+    if (this.player.ragdoll) return false;
+    const d = Math.hypot(a.pos.x - this.player.pos.x, a.pos.z - this.player.pos.z);
+    // works best when nobody is watching the hands
+    const watched = this.actors.some((o) => o !== a && o.faction === 'kbr' && o.active && Math.hypot(o.pos.x - a.pos.x, o.pos.z - a.pos.z) < 3.4);
+    const pFacing = Math.abs(angDiff(this.player.yaw + Math.PI, Math.atan2(a.pos.x - this.player.pos.x, a.pos.z - this.player.pos.z))) < 1.0;
+    const risk = watched ? 0.3 : 1;
+    void pFacing;
+    void d;
+    return Math.random() < a.falseSurrenderRoll * risk * 1.6;
+  }
+
+  betray(a: Actor) {
+    if (a.state === 'falseSurrender') return;
+    a.surrendered = false;
+    a.state = 'fight';
+    a.stateT = 0;
+    a.weapon = a.sidearm;
+    if (a.weapon && a.sidearm) a.sidearm = null;
+    a.morale = Math.max(a.morale, 40);
+    a.target = this.player;
+    a.lastSeenT = this.time;
+  }
+
+  private dropSidearm(a: Actor) {
+    const s = a.sidearm;
+    if (!s) return;
+    a.sidearm = null;
+    s.model.group.removeFromParent();
+  }
+
 
   cuff(t: Actor, by: Actor | null) {
     if (t.cuffed || !t.alive) return;
     t.cuffed = true;
     if (t.faction === 'crim') {
       t.surrendered = true;
+      t.sidearm = null;
       this.stats.crimArrested++;
       this.dropWeapon(t);
     }
@@ -1164,8 +1514,21 @@ export class Game implements GameApi {
     // morale: nearby criminals witness the death
     for (const a of this.actors) {
       if (a.faction !== 'crim' || !a.active || a.surrendered || a === v) continue;
-      const d = Math.hypot(a.pos.x - v.pos.x, a.pos.z - v.pos.z);
-      if (d < 13) a.morale -= v.faction === 'crim' ? 32 : 8;
+      // bodies only demoralise the people who can actually see or hear them
+      const dy = Math.abs(a.groundY - v.groundY);
+      const d = Math.hypot(a.pos.x - v.pos.x, a.pos.z - v.pos.z) + dy * 2.5;
+      if (d < 13) {
+        a.morale -= (v.faction === 'crim' ? 30 : 9) * (1 - d / 18);
+        if (a.state === 'patrol') {
+          a.state = 'alert';
+          a.stateT = 0;
+          a.alertPos = new THREE.Vector3(v.pos.x, 0, v.pos.z);
+          a.alertT = 7;
+        }
+        if (a.archetype === 'coward' && d < 7 && a.morale < 40 && Math.random() < 0.5) {
+          a.surrenderNow = true;
+        }
+      }
     }
     if (v === this.player) this.onPlayerDeath(dir);
     this.refreshOutline();

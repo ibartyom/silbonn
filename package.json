@@ -6,7 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "check": "tsc --noEmit",
+    "audit": "tsx tools/harness.mts && tsx tools/sim-stairs.mts && tsx tools/sim-floors.mts"
   },
   "dependencies": {
     "cannon-es": "^0.20.0",
@@ -23,7 +25,10 @@
     "@types/react-dom": "19.2.3",
     "@types/three": "^0.187.0",
     "@vitejs/plugin-react": "5.1.1",
+    "global-jsdom": "^31.0.0",
+    "jsdom": "^31.2.0",
     "tailwindcss": "4.1.17",
+    "tsx": "^4.23.15",
     "typescript": "5.9.3",
     "vite": "7.3.7",
     "vite-plugin-singlefile": "2.3.0"
