@@ -66,6 +66,11 @@ export class AI {
    * to the landing cell of the target floor.
    */
   goTo(a: Actor, gx: number, gz: number, speed: number, dt: number, layer = a.layer): boolean {
+    // a body on the floor drags itself; it never walks a nav path across slabs
+    if (a.downed || a.crawlT > 0) {
+      this.stop(a, dt);
+      return false;
+    }
     const g = this.g;
     if (a.stairCore >= 0) {
       this.climb(a, dt);
