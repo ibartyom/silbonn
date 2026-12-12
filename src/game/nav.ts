@@ -37,6 +37,21 @@ export interface StairLeg {
  * entry lives on layer `from`, exit on layer `to`; both sit on the landing
  * strip next to the corridor so every floor has the same landing side.
  */
+export interface ElevPortal {
+  x: number;
+  z: number;
+  layerFrom: number;
+  layerTo: number;
+  /** clear rectangle of the car on the floor it is parked at */
+  car: { minX: number; maxX: number; minZ: number; maxZ: number };
+  /** door cell of the landing */
+  door: { x: number; z: number };
+  /** true while the car is level and the doors are wide enough */
+  open: boolean;
+  /** per-floor landing rects, so the link is only usable where it touches */
+  landings: { minX: number; maxX: number; minZ: number; maxZ: number; layer: number }[];
+}
+
 export interface StairCore {
   from: number;
   to: number;
@@ -105,6 +120,15 @@ export class NavGrid {
   layers: number;
   floorH: number;
   stairs: StairCore[] = [];
+  /**
+   * Dynamic elevator portals.
+   *
+   * An elevator is not a stair: the car is only enterable while it is parked and
+   * its doors are open, so the link between floors exists and disappears at
+   * runtime. Each portal lists the cells of the car floor and the doorway on
+   * every floor it serves; A* may only take the link when `open` is true.
+   */
+  elevators: ElevPortal[] = [];
   private g: Float32Array;
   private f: Float32Array;
   private from: Int32Array;
@@ -186,6 +210,23 @@ export class NavGrid {
       for (let x = 0; x < this.w; x++) {
         const px = this.minX + (x + 0.5) * this.cs;
         if (px < x0 || px > x1 || pz < z0 || pz > z1) this.blocked[this.idx(x, z, layer)] = 1;
+      }
+    }
+  }
+  /** block every cell centre outside the union of several rects (irregular floors) */
+  blockOutsideRects(rects: { minX: number; maxX: number; minZ: number; maxZ: number }[], layer: number, tol = 0) {
+    for (let z = 0; z < this.h; z++) {
+      const pz = this.minZ + (z + 0.5) * this.cs;
+      for (let x = 0; x < this.w; x++) {
+        const px = this.minX + (x + 0.5) * this.cs;
+        let inside = false;
+        for (const r of rects) {
+          if (px >= r.minX - tol && px <= r.maxX + tol && pz >= r.minZ - tol && pz <= r.maxZ + tol) {
+            inside = true;
+            break;
+          }
+        }
+        if (!inside) this.blocked[this.idx(x, z, layer)] = 1;
       }
     }
   }
@@ -396,6 +437,33 @@ export class NavGrid {
             this.heap.push(ni);
           }
         }
+      /*
+       * Elevator link. Both the car cell on this floor and the car cell on the
+       * target floor have to be free (the world frees / blocks them as the car
+       * moves), and the portal has to be open. The ride costs a fixed two
+       * seconds plus one storey of travel, so a soldier prefers stairs over a
+       * short hop but takes the car for a three-floor climb.
+       */
+      for (const ev of this.elevators) {
+        if (!ev.open) continue;
+        if (ev.layerFrom !== layer && ev.layerTo !== layer) continue;
+        const wx = this.cellX(cx);
+        const wz = this.cellZ(cz);
+        const inCar = wx > ev.car.minX && wx < ev.car.maxX && wz > ev.car.minZ && wz < ev.car.maxZ;
+        if (!inCar) continue;
+        const other = ev.layerFrom === layer ? ev.layerTo : ev.layerFrom;
+        const ni = this.idx(this.cx(ev.door.x), this.cz(ev.door.z), other);
+        if (this.blocked[ni] || this.closed[ni]) continue;
+        const ng = this.g[cur] + 2.0 + Math.abs(other - layer) * 1.6;
+        const fresh = this.g[ni] === 1e9;
+        if (fresh || ng < this.g[ni]) {
+          if (fresh) this.touched.push(ni);
+          this.g[ni] = ng;
+          this.f[ni] = ng + hh(ni);
+          this.from[ni] = cur;
+          this.heap.push(ni);
+        }
+      }
       // stair portals: only from the exact landing cells
       const wx = this.cellX(cx);
       const wz = this.cellZ(cz);

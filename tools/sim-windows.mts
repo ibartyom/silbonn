@@ -32,7 +32,12 @@ for (const seed of seeds) {
     if (w.colliders.includes(pane)) fail(`seed ${seed}: pane also present in colliders`);
   }
   // pick a ground-floor window on the south or north facade, ideally reachable from the street
-  const g0 = w.windows.filter((win) => win.layer === 0);
+  /*
+   * Only shell windows are audited; the office lobby's glass partition is an
+   * interior pane (marked `ext: false`) and legitimately has a room, not the
+   * street, behind it.
+   */
+  const g0 = w.windows.filter((win) => win.layer === 0 && win.ext !== false);
   if (!g0.length) { fail(`seed ${seed}: no ground-floor windows`); continue; }
   let okBreak = 0;
   for (const win of g0.slice(0, 8)) {

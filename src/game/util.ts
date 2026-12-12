@@ -55,7 +55,7 @@ export interface Box {
   maxY: number;
   minZ: number;
   maxZ: number;
-  kind: 'wall' | 'prop' | 'vehicle' | 'barrier';
+  kind: 'wall' | 'prop' | 'vehicle' | 'barrier' | 'elevator';
   cover: boolean;
   /** walk colliders approximate stair ramps: they stop bullets but never block feet */
   walk?: boolean;
