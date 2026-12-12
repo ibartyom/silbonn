@@ -527,7 +527,7 @@ export class AI {
     switch (a.state) {
       case 'patrol':
         this.patrol(a, dt);
-        if (live) this.engage(a, t!, dt);
+        if (live && t) this.engage(a, t, dt);
         break;
       case 'alert': {
         const pos = a.alertPos ?? a.lastSeenPos;
@@ -535,14 +535,15 @@ export class AI {
         it.crouch = 0;
         if (a.coverPos && Math.hypot(a.coverPos.x - a.pos.x, a.coverPos.z - a.pos.z) > 0.8) this.goTo(a, a.coverPos.x, a.coverPos.z, 2.7, dt, a.coverLayer);
         else if (this.goTo(a, pos.x, pos.z, 2.4, dt, a.layer)) this.setState(a, 'patrol');
-        if (live) this.engage(a, t!, dt);
+        if (live && t) this.engage(a, t, dt);
         else if (a.alertT <= 0) this.setState(a, 'patrol');
         // look around while moving
         if (!a.target) this.scan(a, dt);
         break;
       }
       case 'fight':
-        this.engage(a, t!, dt);
+        if (t) this.engage(a, t, dt);
+        else this.setState(a, 'patrol');
         break;
       case 'reposition': {
         this.hold(a, 0.35);
@@ -704,7 +705,15 @@ export class AI {
   private engage(a: Actor, t: Actor, dt: number) {
     const g = this.g;
     const w = a.weapon;
-    if (!t.active) {
+    /*
+     * The target argument comes from `a.target`, which is cleared the moment a
+     * body dies or a suspect surrenders. A state change made earlier in the same
+     * tick (shock -> stunned, a false surrender -> fight) can land here with a
+     * stale `null`, so treat "no target / inactive target" as "go alert" instead
+     * of dereferencing it. This used to throw inside the frame loop.
+     */
+    if (!t || !t.active || !t.alive) {
+      a.target = null;
       this.setState(a, 'alert');
       return;
     }

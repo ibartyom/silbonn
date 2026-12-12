@@ -181,6 +181,78 @@ for (let i = 0; i < 1800; i++) {
     game.ps.yaw = Math.PI + Math.sin(i * 0.02) * 0.6; // look around while standing
   }
 }
+/*
+ * Combat stage. Walking around empty street proves the walk loop, not the fight:
+ * the freezes that mattered happened around gunfire (a shot, a shout, a hit, a
+ * ragdoll, a death). So the player now raises the pistol, aims and empties it at
+ * a criminal standing right in front of him, and the loop is measured across
+ * every shot, shout and impact that follows. Any wedge in the say queue, a NaN
+ * from a recoil kick or a thrown frame shows up here.
+ */
+const victim: any = game.actors.find((a: any) => a.faction === 'crim' && a.alive);
+if (!victim) bad('no criminal found for the combat stage');
+else {
+  game.ps.drawn = 1;
+  game.ps.wantDrawn = true;
+  const px = game.player.pos.x;
+  const pz = game.player.pos.z;
+  /*
+   * Put the gunman where the whole squad can see him, not just the player: the
+   * combat shouts ("Бросить оружие!") come from troopers acquiring a target, so
+   * a criminal standing alone in front of the player would test ballistics but
+   * not the shout path at all.
+   */
+  victim.pos.set(px, game.player.layer * 3.3, pz - 4);
+  victim.layer = game.player.layer;
+  victim.state = 'fight';
+  victim.morale = 100;
+  /* the two nearest troopers look straight at him so acquisition is immediate */
+  const mates = game.actors.filter((a: any) => a.faction === 'kbr' && a.alive && a !== game.player).slice(0, 2);
+  for (const m of mates) {
+    const yy = victim.pos.z - m.pos.z;
+    const xx = victim.pos.x - m.pos.x;
+    m.yaw = m.yawGoal = Math.atan2(xx, yy);
+    m.lastSeenT = game.time;
+    m.target = victim;
+  }
+  game.ps.yaw = Math.PI; // face -Z, where the target now stands
+  game.ps.pitch = 0;
+  game.keys.delete('KeyW');
+  const shots0 = game.stats.shots;
+  const sub0 = store.ui.get().subtitle;
+  let combatFrames = 0;
+  let shoutLines = 0;
+  let lastSub = sub0;
+  for (let i = 0; i < 600; i++) {
+    combatFrames++;
+    game.rmb = i > 20; // aim after the draw completes
+    game.lmb = i > 30 && i < 200; // hold the trigger through the magazine
+    game.fireBuf = i > 30 && i < 200 ? 0.1 : 0;
+    try {
+      game.loop(16.7 * (frames + i + 1));
+    } catch (e: any) {
+      bad(`combat frame ${i} threw: ${e?.message}\n${e?.stack}`);
+      break;
+    }
+    const s = store.ui.get().subtitle;
+    if (s !== lastSub) {
+      shoutLines++;
+      lastSub = s;
+    }
+    const cp = game.camPos;
+    if (![cp.x, cp.y, cp.z].every(Number.isFinite)) { bad(`camera NaN in combat frame ${i}`); break; }
+    if (![game.player.pos.x, game.player.pos.z, game.player.vitality].every(Number.isFinite)) { bad(`player NaN in combat frame ${i}`); break; }
+    if (game.sayQueue.length > 8) { bad(`say queue grew to ${game.sayQueue.length} during combat`); break; }
+  }
+  game.lmb = false;
+  game.rmb = false;
+  game.fireBuf = 0;
+  const fired = game.stats.shots - shots0;
+  console.log('combat: shots', fired, 'subtitle changes', shoutLines, 'target alive', victim.alive, 'vitality', Math.round(victim.vitality), 'queue', game.sayQueue.length, 'frames', combatFrames);
+  if (fired < 5) bad(`the pistol only fired ${fired} times - the combat path was not exercised`);
+  if (game.sayQueue.length > 8) bad('say queue wedged under combat barks');
+}
+
 const ms = performance.now() - t0;
 const moved = Math.hypot(game.player.pos.x - pos0.x, game.player.pos.z - pos0.z);
 console.log('frames', frames, 'sim time', game.time.toFixed(1), 's', 'ms/frame', (ms / frames).toFixed(2));
@@ -246,5 +318,7 @@ if (win) {
   if (game.framesBroken === 0 && game.world.windowsBroken === 0) bad('window break counter not updated');
 }
 
+if (game.stats.shots < 5) bad('no combat happened in the whole run');
+if (victim.vitality >= 100) bad('target took no damage from 17 pistol rounds');
 console.log(fail === 0 ? 'PASS frame' : `FAILED ${fail}`);
 process.exit(fail === 0 ? 0 : 1);
