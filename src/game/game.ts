@@ -421,7 +421,7 @@ export class Game implements GameApi {
     this.updateActors(dt);
     this.phys.step(dt);
     this.fx.update(dt);
-    this.world.update(dt, this.time, this.mode === 'play' || this.mode === 'dead' ? this.player.pos : this.mode === 'menu' ? this.world.menuFocus : this.camPos);
+    this.world.update(this.time, this.mode === 'play' || this.mode === 'dead' ? this.player.pos : this.mode === 'menu' ? this.world.menuFocus : this.camPos);
     this.updateCamera(dt, dtReal);
     this.rain.visible = this.mode === 'menu';
     if (this.rain.visible) this.updateRain(dtReal);
@@ -1100,7 +1100,8 @@ export class Game implements GameApi {
    * shooter's current stance and only checks geometry + arc.
    */
   canShootFrom(a: Actor, x: number, z: number, layer: number, t: Actor): boolean {
-    const eyeY = layer * FLOOR_H + 1.5;
+    // a crouched body shoots from a much lower eye line; the probe must match
+    const eyeY = layer * FLOOR_H + (a.crouch > 0.5 ? 1.05 : 1.5);
     const tx = t.pos.x;
     const tz = t.pos.z;
     const ty = t.groundY + 1.2;
@@ -1109,7 +1110,6 @@ export class Game implements GameApi {
     const dy = ty - eyeY;
     if (Math.hypot(dx, dz) < 0.6) return false;
     if (Math.abs(dy) > FLOOR_H * 2.1) return false;
-    void a;
     return this.los(_a.set(x, eyeY, z), _b.set(tx, ty, tz));
   }
 

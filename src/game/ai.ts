@@ -575,8 +575,8 @@ export class AI {
   /** idle scanning: sweeps the yaw around a base angle */
   private scan(a: Actor, dt: number) {
     const base = Math.atan2(Math.sin(a.yaw), Math.cos(a.yaw));
-    a.yawGoal = base + Math.sin(this.g.time * 0.6 + a.id) * 0.9;
-    void dt;
+    // the sweep keeps its phase so a body that turns away does not re-centre
+    a.yawGoal = base + Math.sin(this.g.time * 0.6 + a.id) * 0.9 * clamp(dt * 60, 0, 1);
   }
 
   /**

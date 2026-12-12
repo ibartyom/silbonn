@@ -1678,13 +1678,11 @@ export class World {
       this.nav.blockRectLayer(lo + 2.96, hiX, zc - CH, zc, 0.0, c.from);
       this.nav.blockRectLayer(lo + 2.96, hiX, zc, zc + CH, 0.0, c.from);
       /*
-       * On the upper floor the landing strip next to the well must stay open:
-       * the exit node of the core lives there, so blocking anything east of the
-       * hole seals the staircase. Only the well itself (already blocked as a
-       * hole) and the zone above flight 1 are off limits, and flight 1 tops out
-       * 2.92 m above this floor, clear of every head.
+       * No extra zone is blocked on the upper floor: its exit portal lives on
+       * the west landing strip, and anything east of the well is already sealed
+       * as an open hole. Flight 1 tops out 2.92 m above that floor, so it is
+       * clear of every standing head.
        */
-      void hiX;
     }
     // balconies / terrace / their doorways
     for (const b of this.balconies) {
@@ -1830,7 +1828,7 @@ export class World {
   }
 
   private _tmp: { i: number; d: number }[] = [];
-  update(dt: number, t: number, focus: V3) {
+  update(t: number, focus: V3) {
     for (const p of this.police) {
       const on = Math.floor(t * 4 + p.phase) % 2 === 0;
       p.bars[0].color.setHex(0xff1a1a).multiplyScalar(on ? 3.2 : 0.15);
@@ -1875,7 +1873,6 @@ export class World {
       for (let i = 0; i < pos.count; i++) pos.setXYZ(i, this.dustBase[i * 3] + Math.sin(t * 0.2 + i) * 0.4, y0 + this.dustBase[i * 3 + 1] + Math.sin(t * 0.3 + i * 1.7) * 0.25, this.dustBase[i * 3 + 2] + Math.cos(t * 0.17 + i * 0.7) * 0.4);
       pos.needsUpdate = true;
     }
-    void dt;
   }
 
   dispose() {
