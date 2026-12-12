@@ -84,7 +84,7 @@ export interface Intent {
   vel: V3;
   crouch: number;
   pose: 'stand' | 'kneel' | 'sit';
-  hands: 'down' | 'up' | 'head' | 'behind' | 'tablet' | 'cuff' | 'weapon';
+  hands: 'down' | 'up' | 'head' | 'behind' | 'tablet' | 'cuff' | 'weapon' | 'point';
   weapon: WeaponInstance | null;
   weaponBlend: number;
   aimDir: V3;
@@ -212,6 +212,14 @@ const _S = V(),
 const _M = new THREE.Matrix4();
 const _Q = new THREE.Quaternion();
 const _PQ = new THREE.Quaternion();
+/** hard ceiling on joint rotation, radians per second (see dampQ) */
+const MAX_STEP = (900 * Math.PI) / 180;
+/* joint-blend scratch: euler pair, two targets and the two socket copies */
+const _E3 = new THREE.Euler();
+const _QT = new THREE.Quaternion();
+const _QT2 = new THREE.Quaternion();
+const _QTU = new THREE.Quaternion();
+const _QTL = new THREE.Quaternion();
 
 function setAxes(obj: THREE.Object3D, down: V3, zHint: V3) {
   _Y.copy(down).negate();
@@ -224,6 +232,38 @@ function setAxes(obj: THREE.Object3D, down: V3, zHint: V3) {
   obj.parent!.getWorldQuaternion(_PQ);
   obj.quaternion.copy(_PQ.invert().multiply(_Q));
   obj.updateMatrixWorld(true);
+}
+
+/**
+ * Smooth a joint toward its freshly computed pose.
+ *
+ * The procedural rig computes absolute local rotations every frame (torso lean,
+ * look-at, IK sockets). Copying them straight in makes every state change - from
+ * walk to aim, from standing to kneeling - snap in one frame, which is what
+ * reads as "robotic". Rotating a small part of the way toward the target each
+ * frame gives limbs that visibly blend instead, while keeping the pose exact
+ * once the transition has finished (exp decay reaches the target in ~4/rate s).
+ *
+ * `rate` is per second; 20 is nearly instant, 8 is a soft limb settle.
+ */
+function dampQ(obj: THREE.Object3D, target: THREE.Quaternion, rate: number, dt: number) {
+  const step = Math.max(0, Math.min(dt, 0.1));
+  /*
+   * Two limits act together: an exponential approach (fast at first, slow at
+   * the end) and a hard angular speed cap. The cap is what stops a joint from
+   * teleporting when the underlying pose changes by 90 deg in a single frame -
+   * a strike, a snap aim, a pose switch. 900 deg/s keeps every realistic motion
+   * (a punch swings a forearm at ~600-800 deg/s) inside the cap while a pose
+   * switch spreads over two or three frames instead of one.
+   */
+  const ang = 2 * Math.acos(Math.min(1, Math.abs(obj.quaternion.dot(target))));
+  if (ang < 1e-5) {
+    obj.quaternion.copy(target);
+    return;
+  }
+  const k = 1 - Math.exp(-rate * step);
+  const a = Math.min(ang * k, MAX_STEP * step);
+  obj.quaternion.slerp(target, a / ang);
 }
 
 function solve2(upper: THREE.Object3D, lower: THREE.Object3D, target: V3, pole: V3, l1: number, l2: number, flip: boolean) {
@@ -482,7 +522,9 @@ export class Rig {
     const bob = Math.cos(this.phase * 2) * 0.016 * k.walk * stand;
     const limpDip = it.limp * Math.max(0, -Math.sin(this.phase + (it.limpSide ? Math.PI : 0))) * 0.05 * k.walk;
     hips.position.set(Math.sin(this.phase) * 0.012 * k.walk, hy + bob - limpDip, 0);
-    hips.rotation.set(0, 0, Math.sin(this.phase) * 0.03 * k.walk * stand);
+    _E3.set(0, 0, Math.sin(this.phase) * 0.03 * k.walk * stand);
+    _QT.setFromEuler(_E3);
+    dampQ(hips, _QT, 14, dt);
 
     // aim vectors in local frame
     const aim = it.aimDir;
@@ -497,13 +539,36 @@ export class Rig {
     }
     const armed = it.weapon && it.weaponBlend > 0.3 ? 1 : 0;
     const lean = k.crouch * 0.26 + k.hunch * 0.75 - k.sit * 0.28 + it.limp * 0.12;
-    spine.rotation.set(lean - pitL * (it.fpv ? 0.3 : 0.18) * armed + Math.sin(t * 1.4) * 0.006, clamp(yawL, -1.1, 1.1) * 0.45 * armed, it.limp * 0.08 * (it.limpSide ? 1 : -1) + Math.sin(t * 17) * 0.004 * trem);
-    this.neck.rotation.set(0, 0, 0);
-    this.head.rotation.set(
-      clamp(-pitL, -0.8, 0.9) - spine.rotation.x * 0.5 + Math.sin(it.nod * Math.PI) * 0.4 + k.hunch * 0.5 + Math.sin(t * 21) * 0.012 * trem,
-      clamp(yawL, -1.2, 1.2) - spine.rotation.y,
-      Math.sin(t * 19) * 0.01 * trem,
+    /*
+     * Torso, neck and head are blended rather than assigned. The spine carries
+     * most of the transitional weight (it is the joint between pelvis and
+     * shoulders), the neck gets a softer, slightly delayed follow so a head turn
+     * leads the shoulders instead of snapping with them - the usual cue that
+     * separates a hand-animated look from a stiff one.
+     */
+    _E3.set(
+      lean - pitL * (it.fpv ? 0.3 : 0.18) * armed + Math.sin(t * 1.4) * 0.006,
+      clamp(yawL, -1.1, 1.1) * 0.45 * armed,
+      it.limp * 0.08 * (it.limpSide ? 1 : -1) + Math.sin(t * 17) * 0.004 * trem,
     );
+    _QT.setFromEuler(_E3);
+    dampQ(spine, _QT, 16, dt);
+    /*
+     * The look rotation is split across neck and head the way a real neck
+     * carries part of a turn: about 30 % at the neck, the rest at the head, so
+     * the total gaze direction is unchanged while the two joints move together
+     * instead of one rigid skull on a stick.
+     */
+    const headPitch = clamp(-pitL, -0.8, 0.9) - spine.rotation.x * 0.5 + Math.sin(it.nod * Math.PI) * 0.4 + k.hunch * 0.5 + Math.sin(t * 21) * 0.012 * trem;
+    const headYaw = clamp(yawL, -1.2, 1.2) - spine.rotation.y;
+    const headRoll = Math.sin(t * 19) * 0.01 * trem;
+    _E3.set(headPitch * 0.3, headYaw * 0.3, headRoll * 0.4);
+    _QT.setFromEuler(_E3);
+    dampQ(this.neck, _QT, 10, dt);
+    // the head takes the remainder, measured against the blended neck
+    _E3.set(headPitch - this.neck.rotation.x, headYaw - this.neck.rotation.y, headRoll);
+    _QT2.setFromEuler(_E3);
+    dampQ(this.head, _QT2, 13, dt);
     this.head.visible = !it.fpv;
     this.neck.visible = !it.fpv;
     root.updateMatrixWorld(true);
@@ -648,6 +713,21 @@ export class Rig {
           tgt.copy(sh).add(this.yv(i === 0 ? 0.0 : -0.02, -0.33, 0.33, T[6]));
           this.yv(s * 0.8, -0.8, -0.2, pole);
           break;
+        /*
+         * Leading a civilian out: the right arm is thrown forward and slightly
+         * across the body (the "this way" gesture), the left one stays low and
+         * ready. It has to read at ten metres, so the arm is fully extended.
+         */
+        case 'point':
+          if (i === 0) {
+            tgt.copy(sh).add(this.yv(s * 0.1, 0.16, 0.52, T[6]));
+            tgt.y += Math.sin(t * 3.2) * 0.05;
+            this.yv(s * 0.6, -0.3, 0.4, pole);
+          } else {
+            tgt.copy(sh).add(this.yv(s * 0.05, -0.5, 0.06, T[6]));
+            this.yv(s * 0.7, -0.5, -0.4, pole);
+          }
+          break;
         case 'cuff':
           tgt.copy(it.cuffTarget ?? sh).add(this.yv(s * 0.07, 0.0, 0, T[6]));
           tgt.y += Math.sin(t * 11 + i) * 0.015;
@@ -663,7 +743,24 @@ export class Rig {
         this.yv(s * 0.45, -1, -0.2, pole);
       }
       if (trem > 0) tgt.add(T[6].set(Math.sin(t * 23 + i * 2) * 0.012 * trem, Math.sin(t * 29 + i) * 0.012 * trem, Math.sin(t * 17) * 0.01 * trem));
+      /*
+       * Solve into scratch joints first, then slerp the real ones a fraction of
+       * the way. The whole reach still lands exactly (the solved pose is the
+       * target, and an exp decay converges on it), but the elbow and shoulder
+       * now trail the hand for a few frames, which reads as muscle rather than
+       * a two-bone robot arm. The lower bone follows harder than the upper so
+       * the elbow bend leads slightly - anatomically the forearm snaps to the
+       * new target first and the shoulder catches up.
+       */
+      _QTU.copy(arm.up.quaternion);
+      _QTL.copy(arm.lo.quaternion);
       solve2(arm.up, arm.lo, tgt, pole, 0.3, 0.27, true);
+      _QT.copy(arm.lo.quaternion);
+      arm.lo.quaternion.copy(_QTL);
+      dampQ(arm.lo, _QT, 40, dt);
+      _QT2.copy(arm.up.quaternion);
+      arm.up.quaternion.copy(_QTU);
+      dampQ(arm.up, _QT2, 26, dt);
     }
     void wdir;
     root.updateMatrixWorld(true);

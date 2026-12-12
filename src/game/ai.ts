@@ -906,12 +906,32 @@ export class AI {
       else this.goTo(a, ev.x, ev.z, 1.4, dt, 0);
       return;
     }
+    /*
+     * Being led out. A field agent who has reached the hostage and waved him
+     * toward the exit sets `escorted`; from that moment the civilian stops
+     * kneeling, gets up and hurries to the evac point, hands half raised so the
+     * squad can still tell him from a suspect.
+     */
+    if (a.escorted) {
+      it.pose = 'stand';
+      it.hands = 'up';
+      it.hunch = 0.15;
+      it.tremble = 0.25;
+      const ev = g.world.evac;
+      if (Math.hypot(ev.x - a.pos.x, ev.z - a.pos.z) < 6.5) {
+        a.safe = true;
+        this.stop(a, dt);
+        return;
+      }
+      if (this.goTo(a, ev.x, ev.z, 2.1, dt, 0)) a.safe = true;
+      return;
+    }
     it.pose = 'kneel';
     it.hands = 'head';
     it.hunch = 0.9;
     it.tremble = 0.5 + Math.min(1, a.panic) * 0.8;
     this.stop(a, dt);
-    // a hostage near a gun goes for the exit once the room is clear
+    // a hostage in a room the squad already cleared makes his own way out
     if (a.home && a.home.cleared && !a.cuffed) {
       const ev = g.world.evac;
       if (this.goTo(a, ev.x, ev.z, 1.6, dt, 0)) a.safe = true;
@@ -988,7 +1008,11 @@ export class AI {
     let bd = maxD;
     for (const t of this.g.actors) {
       if (!t.alive || t.cuffed) continue;
-      const ok = (t.faction === 'crim' && (t.surrendered || t.downed)) || t.faction === 'hostage';
+      /*
+       * Hostages are led out, not arrested: only the player cuffs them for the
+       * rescue counter. The agent's list is therefore suspects only.
+       */
+      const ok = t.faction === 'crim' && (t.surrendered || t.downed);
       if (!ok) continue;
       const d = Math.hypot(t.pos.x - a.pos.x, t.pos.z - a.pos.z);
       if (d < bd && (any || this.g.los(this.eye(a, _e), this.chest(t, _c)))) {
@@ -996,6 +1020,50 @@ export class AI {
         best = t;
       }
     }
+    return best;
+  }
+
+  /**
+   * Any criminal still fighting and visible near the agent.
+   *
+   * Awareness here is deliberately wider than the firing cone: a field agent
+   * who is turned toward a hostage must still notice a gunman behind or beside
+   * him, otherwise he would lead a civilian out in front of an armed suspect.
+   * Anything within 8 m counts from any direction, anything further out has to
+   * be roughly in front (a ~120 deg cone).
+   */
+  private liveThreat(a: Actor, maxD: number): Actor | null {
+    for (const t of this.g.actors) {
+      if (t.faction !== 'crim' || !t.alive || !t.active || t.surrendered || t.downed || t.cuffed) continue;
+      const d = Math.hypot(t.pos.x - a.pos.x, t.pos.z - a.pos.z);
+      if (d > maxD) continue;
+      const fov = d < 8 ? -1 : -0.5;
+      if (this.canSee(a, t, maxD, fov)) return t;
+    }
+    return null;
+  }
+
+  /**
+   * Hostage the agent is currently responsible for: closest kneeling, uncuffed
+   * civilian in the same room or the neighbouring corridor, within shouting
+   * distance. `a.ward` remembers the choice so the agent does not oscillate.
+   */
+  private findWard(a: Actor): Actor | null {
+    const cur = a.ward;
+    if (cur && cur.alive && !cur.cuffed && !cur.safe && cur.faction === 'hostage') return cur;
+    let best: Actor | null = null;
+    let bd = 15;
+    for (const t of this.g.actors) {
+      if (t.faction !== 'hostage' || !t.alive || t.cuffed || t.safe) continue;
+      const d = Math.hypot(t.pos.x - a.pos.x, t.pos.z - a.pos.z);
+      if (d < bd) {
+        bd = d;
+        best = t;
+      }
+    }
+    a.ward = best;
+    a.escortT = 0;
+    a.escortSaid = false;
     return best;
   }
 
@@ -1292,6 +1360,44 @@ export class AI {
         break;
       }
       case 'move': {
+        /*
+         * Window assault. When the order carries a window id the squad does not
+         * walk to a door at all: it stacks under the shattered pane, climbs
+         * through it (the same traversal the pathfinder would use) and forms up
+         * inside. This is how a fire team takes floor 1 without ever touching a
+         * ground-floor entrance - break the glass, vault, clear.
+         */
+        if (o.win !== undefined && o.win >= 0) {
+          const op = g.world.openings.find((x) => x.win === o.win);
+          if (!op) {
+            // the pane was repaired? fall back to a normal entry
+            o.win = -1;
+            break;
+          }
+          const perp = _d.set(-(op.alongX ? 0 : 1), 0, op.alongX ? 1 : 0);
+          const off = ((a.slot % 3) - 1) * 1.0;
+          const side = op.alongX ? Math.sign(op.z) || 1 : Math.sign(op.x) || 1;
+          const ox = op.alongX ? op.x + perp.x * off : op.x - side * 1.6;
+          const oz = op.alongX ? op.z - side * 1.6 : op.z + perp.z * off;
+          this.hold(a, 0.25);
+          if (Math.hypot(ox - a.pos.x, oz - a.pos.z) > 0.75 || a.layer !== 0) {
+            this.goTo(a, ox, oz, 3.2, dt, 0);
+            break;
+          }
+          // stack under the sill, then commit to the aperture one by one
+          this.stop(a, dt);
+          a.yawGoal = Math.atan2(op.x - a.pos.x, op.z - a.pos.z);
+          if (a.stateT > 0.45 + (a.slot % 3) * 0.35) {
+            a.winT = 0.55;
+            a.winId = op.win;
+            a.stateT = 0;
+            o.type = 'clear';
+            o.room = g.world.roomsOn(op.layer).find((r) => op.x > r.minX && op.x < r.maxX && op.z > r.minZ && op.z < r.maxZ);
+            o.wpI = 0;
+          }
+          it.aimDir.set(Math.sin(a.yawGoal), -0.02, Math.cos(a.yawGoal));
+          break;
+        }
         const e = o.ent!;
         const perp = _d.set(-e.dir.z, 0, e.dir.x);
         const off = ((a.slot % 3) - 1) * 1.1;
@@ -1309,7 +1415,14 @@ export class AI {
         break;
       }
       case 'clear': {
-        const r = o.room!;
+        const r = o.room;
+        if (!r) {
+          // a window entry without an identified room: sweep the floor instead
+          o.type = 'floor';
+          o.wpI = 0;
+          o.layer = a.layer;
+          break;
+        }
         const wps: THREE.Vector3[] = [r.doorOut, r.doorIn, ...r.sweep];
         const wp = wps[Math.min(o.wpI, wps.length - 1)];
         this.hold(a, 0.75);
@@ -1550,6 +1663,44 @@ export class AI {
         g.say(a.name, 'Все задержаны. Прикрываю тыл.');
         o.type = 'follow';
       }
+    }
+    /*
+     * Hostage escort. A field agent is the one who talks the civilians out: he
+     * walks up to a kneeling hostage who is not yet safe, stops beside them and
+     * points at the exit. The hostage's own AI then makes for the evac point
+     * while the agent keeps his cone of fire on the corridor.
+     */
+    /*
+     * The escort duty is a calm-time task: an agent never turns his back on a
+     * live shooter to walk a civilian out. If a threat is visible within 20 m
+     * the combat branch below keeps priority and the hostages wait.
+     */
+    const threat = this.liveThreat(a, 20);
+    const ward = threat ? null : this.findWard(a);
+    if (ward) {
+      const d = Math.hypot(ward.pos.x - a.pos.x, ward.pos.z - a.pos.z);
+      if (d > 2.2) {
+        this.goTo(a, ward.pos.x, ward.pos.z, 2.0, dt, ward.layer);
+        this.hold(a, 0.2);
+        return;
+      }
+      this.stop(a, dt);
+      this.faceTo(a, g.world.evac.x, g.world.evac.z);
+      it.hands = 'point';
+      a.escortT = (a.escortT ?? 0) + dt;
+      if (a.escortT > 1.1 && !a.escortSaid) {
+        a.escortSaid = true;
+        g.say(a.name, 'Выход там. Прикройся и иди за мной, я прикрою.');
+      }
+      if (a.escortT > 2.4) {
+        // nudge the hostage along and step aside so the lane stays open
+        ward.escorted = true;
+        a.escortT = 0;
+        a.escortSaid = false;
+        a.ward = null;
+        return;
+      }
+      return;
     }
     /*
      * In combat the agent is cautious: he backs up behind cover, watches the

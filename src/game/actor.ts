@@ -29,6 +29,8 @@ export interface Order {
   layer: number;
   /** stair core index for 'guard' / 'up' */
   stair: number;
+  /** window id for a breach through a shattered pane (orders: move) */
+  win?: number;
 }
 
 export class Actor {
@@ -111,6 +113,12 @@ export class Actor {
   order: Order = { type: 'follow', wpI: 0, holdYaw: 0, holdPos: new THREE.Vector3(), layer: 0, stair: -1 };
   cuffT = 0;
   cuffTarget: Actor | null = null;
+  /** field-agent duty: the hostage he is currently leading out of the building */
+  ward: Actor | null = null;
+  /** set once the agent has waved this hostage toward the exit */
+  escorted = false;
+  escortT = 0;
+  escortSaid = false;
   slot = 0;
   nodT = 0;
   panic = 0;

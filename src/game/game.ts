@@ -793,6 +793,12 @@ export class Game implements GameApi {
     p.wheelSel = -1;
     const w = this.world;
     const floorNo = this.player.layer + 1;
+    /*
+     * Window assault entry. It only appears when a shattered ground-floor pane
+     * is within reach of the commander: the squad can then enter the building
+     * through the hole instead of walking to a door.
+     */
+    const winOffer = this.nearWindow();
     p.wheelItems = [
       'Следовать за мной',
       'Ждать на позиции',
@@ -802,7 +808,7 @@ export class Game implements GameApi {
       `Зачистить этаж ${floorNo}`,
       this.player.layer + 1 < w.floors ? `Подняться на этаж ${floorNo + 1}` : 'Осмотреть крышу',
       'Держать сектор / лестницу',
-      'Собраться у двери — готовность к штурму',
+      winOffer !== null ? 'Войти в окно и зачистить' : 'Собраться у двери — готовность к штурму',
     ];
     ui.set({ wheel: { items: p.wheelItems, sel: -1 }, prompt: null });
   }
@@ -939,11 +945,41 @@ export class Game implements GameApi {
       o.layer = a.layer;
       this.say(a.name, 'Держу лестницу. Сектор перекрыт.');
     } else {
-      o.type = 'stack';
-      o.ent = w.entrances[0];
-      o.layer = 0;
-      this.say(a.name, 'Собираюсь у двери. Готов к штурму.');
+      const win = this.nearWindow();
+      if (win !== null) {
+        o.type = 'move';
+        o.win = win;
+        o.ent = undefined;
+        o.layer = 0;
+        o.wpI = 0;
+        this.say(a.name, 'Иду в окно, зачищаю.');
+      } else {
+        o.type = 'stack';
+        o.ent = w.entrances[0];
+        o.layer = 0;
+        this.say(a.name, 'Собираюсь у двери. Готов к штурму.');
+      }
     }
+  }
+
+  /**
+   * Best shattered ground-floor pane for a window assault, measured from the
+   * commander and from the squad: only panes close to the squad make sense,
+   * otherwise the men would walk further than to the front door.
+   */
+  private nearWindow(): number | null {
+    const p = this.player;
+    let best: number | null = null;
+    let bd = 26;
+    for (const op of this.world.openings) {
+      if (op.layer !== 0) continue;
+      const d = Math.hypot(op.x - p.pos.x, op.z - p.pos.z);
+      if (d < bd) {
+        bd = d;
+        best = op.win;
+      }
+    }
+    return best;
   }
 
   // =============== tactical crate & loadout ===============

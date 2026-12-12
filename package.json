@@ -8,7 +8,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "check": "tsc --noEmit",
-    "audit": "tsx tools/harness.mts && tsx tools/sim-stairs.mts && tsx tools/sim-floors.mts && tsx tools/sim-windows.mts && tsx tools/sim-seams.mts && tsx tools/sim-squad.mts && tsx tools/sim-freeze.mts && tsx tools/sim-wounds.mts && tsx tools/sim-boot.mts && tsx tools/sim-frame.mts"
+    "audit": "tsx tools/harness.mts && tsx tools/sim-stairs.mts && tsx tools/sim-floors.mts && tsx tools/sim-windows.mts && tsx tools/sim-seams.mts && tsx tools/sim-squad.mts && tsx tools/sim-window-assault.mts && tsx tools/sim-escort.mts && tsx tools/sim-joints.mts && tsx tools/sim-freeze.mts && tsx tools/sim-wounds.mts && tsx tools/sim-boot.mts && tsx tools/sim-frame.mts"
   },
   "dependencies": {
     "cannon-es": "^0.20.0",
