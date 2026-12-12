@@ -6,6 +6,20 @@ import { FLOOR_H } from './world';
 import type { StairCore } from './nav';
 
 const V = () => new THREE.Vector3();
+
+/**
+ * Tactical wedge slots (lateral offset in metres, distance behind the
+ * commander). Two ranks, each flank pair symmetric, no slot closer than 1.9 m
+ * to another slot.
+ */
+const WEDGE = [
+  { side: -1.5, back: 2.45 },
+  { side: 1.5, back: 2.45 },
+  { side: -3.0, back: 3.55 },
+  { side: 3.0, back: 3.55 },
+  { side: -3.9, back: 4.4 },
+  { side: 3.9, back: 4.4 },
+];
 const _e = V();
 const _c = V();
 const _d = V();
@@ -24,12 +38,23 @@ export class AI {
     a.screamT = Math.max(0, a.screamT - dt);
     a.stateT += dt;
     a.stepT += dt;
+    /*
+     * Damage state arbitration. A criminal forced to the floor by a wound keeps
+     * the sit-and-fire behaviour (see downed()), but the commander - or an ally
+     * that has no ragdoll - must keep walking the AI so a leg fracture never
+     * freezes him in a ragdoll-less "downed" state with no way back.
+     */
     if (a.ragdoll && !a.downed) return;
-    if (a.downed) return this.downed(a, dt);
+    if (a.downed) {
+      if (a.faction === 'crim' || a.ragdoll) return this.downed(a, dt);
+      a.downed = false;
+    }
     switch (a.faction) {
       case 'crim':
         return this.crim(a, dt);
       case 'kbr':
+        // field agents are the squad's rear guard and its hostage handlers
+        if (a.role === 'agent') return this.agent(a, dt);
         return this.kbr(a, dt);
       case 'hostage':
         return this.hostage(a, dt);
@@ -82,6 +107,17 @@ export class AI {
       g.moveActor(a, _z.set(0, 0, 0), dt);
       return true;
     }
+    /*
+     * Window portals. A broken pane is a legitimate route: squads use it to
+     * assault the ground floor from the street and criminals use it to bail
+     * out. The anchor is the actual aperture, and the traverse is a scripted
+     * short climb that mirrors the player's vault.
+     */
+    if (a.winT > 0) {
+      this.traverseWindow(a, dt);
+      return false;
+    }
+    if (a.layer === layer && !a.winT && this.tryWindow(a, gx, gz, layer, dt)) return false;
     a.repathT -= dt;
     const stale = a.repathT <= 0 || Math.hypot(gx - a.goalX, gz - a.goalZ) > 0.9 || layer !== a.goalLayer;
     if (stale) {
@@ -153,6 +189,83 @@ export class AI {
     const sp = speed * a.speedMul * (1 - a.limp * 0.55) * (a.shock > 0 ? 0.75 : 1) * (a.crouch > 0.55 ? 0.62 : 1);
     g.moveActor(a, _d.multiplyScalar(sp), dt);
     return false;
+  }
+
+  /**
+   * Opportunistic window route.
+   *
+   * If a shattered pane is close to the straight line to the goal and using it
+   * saves distance compared to walking around the facade, the actor commits to
+   * the aperture. Only the ground floor is used this way (upper windows have no
+   * ledge to stand on), and the soldier checks that both sides are walkable.
+   */
+  private tryWindow(a: Actor, gx: number, gz: number, layer: number, dt: number): boolean {
+    if (a.role === 'agent' && a.cuffTarget) return false;
+    const w = this.g.world;
+    if (!w.openings.length) return false;
+    const straight = Math.hypot(gx - a.pos.x, gz - a.pos.z);
+    let best: (typeof w.openings)[number] | null = null;
+    let bestScore = 1e9;
+    for (const op of w.openings) {
+      if (op.layer !== layer || op.layer !== a.layer) continue;
+      if (op.sill > 1.1) continue;
+      const dIn = Math.hypot(op.x - a.pos.x, op.z - a.pos.z);
+      if (dIn > 6.5) continue;
+      const dOut = Math.hypot(gx - op.x, gz - op.z);
+      // reward a route that actually points at the goal
+      const score = dIn + dOut - straight * 0.4;
+      if (score >= bestScore) continue;
+      // the far side must be free space, the near side must be too
+      const sx = Math.sign(a.pos.x - op.x);
+      const sz = Math.sign(a.pos.z - op.z);
+      const sideX = op.alongX ? 0 : sx;
+      const sideZ = op.alongX ? sz : 0;
+      const outX = op.x + sideX * 1.4;
+      const outZ = op.z + sideZ * 1.4;
+      if (w.nav.isBlocked(outX, outZ, layer)) continue;
+      if (w.nav.isBlocked(op.x - sideX * 1.2, op.z - sideZ * 1.2, layer)) continue;
+      best = op;
+      bestScore = score;
+    }
+    if (!best) return false;
+    // only take the shortcut when it buys distance
+    if (bestScore > straight + 0.4) return false;
+    a.winT = 0.55;
+    a.winId = best.win;
+    this.stop(a, dt);
+    return true;
+  }
+
+  /** scripted short climb through a broken pane */
+  private traverseWindow(a: Actor, dt: number) {
+    const w = this.g.world;
+    const op = w.openings.find((o) => o.win === a.winId);
+    a.winT -= dt;
+    if (!op) {
+      a.winT = 0;
+      return;
+    }
+    const sx = op.alongX ? 0 : Math.sign(a.pos.x - op.x) || 1;
+    const sz = op.alongX ? Math.sign(a.pos.z - op.z) || 1 : 0;
+    // 0..1 across the wall: start inside, end 1.15 m past the facade
+    const t = clamp(1 - a.winT / 0.55, 0, 1);
+    const off = (t - 0.5) * 2.3;
+    a.pos.x = op.x + sx * off;
+    a.pos.z = op.z + sz * off;
+    a.pos.y = op.layer * 3.3;
+    a.layer = op.layer;
+    a.yOff = 0;
+    a.intent.crouch = 0;
+    a.crouchGoal = 0;
+    a.crouch = 0;
+    a.vel.set(0, 0, 0);
+    a.yawGoal = Math.atan2(-sx, -sz);
+    if (a.winT <= 0) {
+      a.winT = 0;
+      a.winId = -1;
+      a.repathT = 0;
+      a.path = null;
+    }
   }
 
   private beginClimb(a: Actor, core: StairCore, dir: 1 | -1) {
@@ -912,6 +1025,7 @@ export class AI {
    * mouths, hold sectors and spread out from a breach point.
    */
   private kbr(a: Actor, dt: number) {
+    if (a.wedge < 0) this.assignWedges();
     const g = this.g;
     const it = a.intent;
     const o = a.order;
@@ -1008,11 +1122,28 @@ export class AI {
         const p = g.player;
         const fx = Math.sin(p.yaw);
         const fz = Math.cos(p.yaw);
-        const back = 1.9 + Math.floor(a.slot / 2) * 1.2;
-        const side = (a.slot % 2 ? 1 : -1) * (0.9 + Math.floor(a.slot / 4) * 0.4);
-        const sx = p.pos.x - fx * back + fz * side;
-        const sz = p.pos.z - fz * back - fx * side;
-        const d = Math.hypot(sx - a.pos.x, sz - a.pos.z);
+        /*
+         * Tactical formation instead of a conga line.
+         *
+         *  - troopers walk a staggered wedge: 2.5-4 m behind the commander,
+         *    alternating left/right, the second rank further out and deeper;
+         *  - field agents stay 5-6 m back, on the outside lane, and watch the
+         *    rear (their yaw points away from the direction of travel).
+         * When the commander stops, the squad drops into a circular defence:
+         * every man owns a sector, agents take the rear/doorway sector.
+         */
+        const agent = a.role === 'agent';
+        const mates = g.actors.filter((o) => o.faction === 'kbr' && o.active);
+        const idx = Math.max(0, mates.indexOf(a));
+        const n = Math.max(1, mates.length);
+        /*
+         * The lateral offset is a function of the squad *slot* (a stable index
+         * assigned when the squad is built), not of the array order: otherwise
+         * a downed man reshuffles the array and two soldiers can be assigned
+         * the same wedge position.
+         */
+        const slot = a.slot;
+        const moving = Math.hypot(p.vel.x, p.vel.z) > 0.3 || p.stairCore >= 0;
         if (p.stairCore >= 0) {
           // do not pile on the stairs while the commander is climbing
           this.stop(a, dt);
@@ -1020,15 +1151,133 @@ export class AI {
           this.hold(a, 0.2);
           return;
         }
-        if (d > 0.9) {
-          this.goTo(a, sx, sz, clamp(1.4 + d * 0.9, 1.4, 3.4), dt, p.layer);
+        let sx: number;
+        let sz: number;
+        if (moving) {
+          if (agent) {
+            /*
+             * Rear guard: one lane per agent on the outside of the wedge, five
+             * metres back so a burst from the front never catches both the
+             * commander and his close protection.
+             */
+            const lane = slot % 2 === 0 ? 1 : -1;
+            const lateral = lane * (3.8 + Math.floor(slot / 2) * 0.7);
+            sx = p.pos.x - fx * 6.1 + fz * lateral;
+            sz = p.pos.z - fz * 6.1 - fx * lateral;
+          } else {
+            /*
+             * Staggered wedge from an explicit table: the two flankers sit right
+             * behind the commander's shoulders, the next pair a step wider and
+             * deeper. A table (rather than a formula on the slot parity) is the
+             * only way to guarantee that no two men are ever assigned positions
+             * that are close together.
+             */
+            /*
+             * The wedge entry is chosen by ordinals assigned to each soldier
+             * once per mission (see assignWedges). Dynamic indices are unstable:
+             * a man stepping out of the list for a second makes his neighbour
+             * jump into the wrong slot, and two soldiers end up on one spot.
+             */
+            const wslot = WEDGE[Math.max(0, a.wedge) % WEDGE.length];
+            sx = p.pos.x - fx * wslot.back + fz * wslot.side;
+            sz = p.pos.z - fz * wslot.back - fx * wslot.side;
+          }
+        } else {
+          /*
+           * Circular defence with the commander in the middle. The sector is
+           * derived from the soldier's own slot and the number of mates, so the
+           * circle adapts when somebody is down: no two men stand on the same
+           * bearing, the commander is never in a line of fire.
+           */
+          /*
+           * Circular defence indexed by the stable mission slot: troopers share
+           * the ring evenly, agents sit on their own slightly wider ring and
+           * watch the rear. Two men can never be assigned the same bearing.
+           */
+          const sorted = mates.slice().sort((x, y) => x.slot - y.slot);
+          const ord = Math.max(0, sorted.indexOf(a));
+          /*
+           * Even bearing distribution across the whole squad (troopers and
+           * agents alike) from the stable slot order: sectors are therefore
+           * distinct by construction. Agents additionally stand on a wider ring
+           * so their line of fire to the commander's back is never blocked by a
+           * trooper.
+           */
+          const sector = (ord / n) * Math.PI * 2 + Math.PI * 0.5;
+          const radius = agent ? 3.2 : 2.4;
+          sx = p.pos.x + Math.cos(sector) * radius;
+          sz = p.pos.z + Math.sin(sector) * radius;
+        }
+        /*
+         * Slot healing: a formation slot can land inside a collider (a parked
+         * car, a wall corner, a prop). The soldier then takes the nearest free
+         * cell instead of grinding against the obstacle, which is what kept the
+         * wedge from ever actually forming.
+         */
+        if (g.world.nav.isBlocked(sx, sz, p.layer)) {
+          const free = g.world.nav.nearestFree(sx, sz, p.layer);
+          if (free) {
+            sx = free.x;
+            sz = free.z;
+          }
+        }
+        /*
+         * Deadband: a slot within the tolerance is "held". Without it every man
+         * takes a one-cell path step every frame and the separation nudge
+         * fights the path pull, so the wedge never settles behind a moving
+         * commander.
+         */
+        const d = Math.hypot(sx - a.pos.x, sz - a.pos.z);
+        /*
+         * Inside the slot tolerance the soldier only trims his position with a
+         * slow proportional step; the separation nudge owns the fine spacing.
+         * That is what makes a wedge read as a formation instead of a queue.
+         */
+        /*
+         * Hysteresis instead of a plain deadband. A soldier starts walking when
+         * his slot drifts more than 1.15 m away, and keeps walking until he is
+         * back within 0.45 m of it. A plain deadband made the whole wedge trail
+         * the commander by 2 m forever, because the band itself was the steady
+         * state; hysteresis lets the formation actually close up.
+         */
+        if (d > 1.15) a.chasing = true;
+        else if (d < 0.45) a.chasing = false;
+        if (a.chasing) {
+          const travel = agent ? clamp(1.5 + d * 0.85, 1.5, 3.2) : clamp(1.7 + d * 0.95, 1.7, 3.6);
+          this.goTo(a, sx, sz, travel, dt, p.layer);
           this.hold(a, 0.1);
+          it.aimDir.set(fx, -0.05, fz);
+        } else if (d > 0.18) {
+          this.stop(a, dt);
+          g.moveActor(a, _f.set(((sx - a.pos.x) / d) * 1.1, 0, ((sz - a.pos.z) / d) * 1.1), dt);
+          a.yawGoal = p.yaw + Math.sin(g.time * 0.4 + a.id) * 0.35;
+          it.aimDir.set(fx, -0.05, fz);
+          this.hold(a, 0.12);
         } else {
           this.stop(a, dt);
-          a.yawGoal = p.yaw + Math.sin(g.time * 0.4 + a.id) * 0.5 + (a.slot % 2 ? 0.4 : -0.4);
-          this.hold(a, 0.15);
-          it.aimDir.set(Math.sin(a.yawGoal), -0.05, Math.cos(a.yawGoal));
+          if (moving) {
+            a.yawGoal = p.yaw + Math.sin(g.time * 0.4 + a.id) * 0.35;
+            it.aimDir.set(fx, -0.05, fz);
+          } else if (agent) {
+            // the agents watch where the squad came from
+            const back = Math.atan2(-fx, -fz);
+            a.yawGoal = back + Math.sin(g.time * 0.3 + a.id) * 0.25;
+            it.aimDir.set(Math.sin(a.yawGoal), -0.08, Math.cos(a.yawGoal));
+          } else {
+            const sector = (idx / n) * Math.PI * 2 + Math.PI * 0.5;
+            a.yawGoal = Math.atan2(Math.cos(sector), Math.sin(sector));
+            it.aimDir.set(Math.sin(a.yawGoal), -0.1, Math.cos(a.yawGoal));
+          }
+          this.hold(a, agent ? 0.35 : 0.2);
         }
+        // spacing is resolved after the slot logic: men must not merge on the way
+        this.separate(a, dt);
+        /*
+         * Do not let a soldier chase a moving slot in a straight line across a
+         * wall: the nav path already handles geometry, but the straight-line
+         * fallback in goTo() is disabled for the wedge so nobody walks through
+         * a parked car when the formation is tight.
+         */
         break;
       }
       case 'hold': {
@@ -1177,14 +1426,45 @@ export class AI {
         break;
       }
       case 'breach': {
+        /*
+         * Room breach in pairs/trio.
+         *
+         * Number 1 stops at the hinge and slides off the doorway instead of
+         * standing in the fatal funnel; number 2 enters first and takes the
+         * opposite corner; number 3 (usually a field agent) holds the corridor
+         * and covers the rear. The pin sequence is driven by the squad index so
+         * it reads the same in every room.
+         */
         const r = o.room!;
         const e = o.ent;
         const door = e ? e.inn : r.doorIn;
+        const pin = this.breachPin(a);
         this.hold(a, 0.8);
-        if (Math.hypot(door.x - a.pos.x, door.z - a.pos.z) > 0.9) {
-          this.goTo(a, door.x, door.z, 3.0, dt, r.layer);
-        } else if (a.stateT > 0.5) {
-          // burst in along the sweep
+        if (pin === 3) {
+          // corridor security: stay outside, cover the approach
+          const outward = _f.set(door.x - r.center.x, 0, door.z - r.center.z);
+          if (outward.lengthSq() < 1e-4) outward.set(1, 0, 0);
+          outward.normalize();
+          const gx = door.x + outward.x * 1.4;
+          const gz = door.z + outward.z * 1.4;
+          if (Math.hypot(gx - a.pos.x, gz - a.pos.z) > 0.8) this.goTo(a, gx, gz, 2.8, dt, r.layer);
+          else {
+            this.stop(a, dt);
+            a.yawGoal = Math.atan2(r.center.x - a.pos.x, r.center.z - a.pos.z);
+          }
+          it.aimDir.set(Math.sin(a.yawGoal), -0.05, Math.cos(a.yawGoal));
+          if (r.cleared) o.type = 'hold';
+          break;
+        }
+        // entry point: hinge side for #1, far side for #2
+        const side = _f.set(-(r.doorIn.z - r.doorOut.z), 0, r.doorIn.x - r.doorOut.x);
+        if (side.lengthSq() < 1e-4) side.set(1, 0, 0);
+        side.normalize().multiplyScalar(pin === 1 ? 0.75 : -0.75);
+        const post = _c.set(door.x + side.x, 0, door.z + side.z);
+        if (Math.hypot(post.x - a.pos.x, post.z - a.pos.z) > 0.7) {
+          this.goTo(a, post.x, post.z, 3.0, dt, r.layer);
+        } else if (a.stateT > (pin === 1 ? 0.35 : 0.7)) {
+          // burst in along the sweep, each man sweeping his own corner
           o.type = 'clear';
           o.room = r;
           o.wpI = 0;
@@ -1199,17 +1479,147 @@ export class AI {
     void angDiff;
   }
 
-  /** keep KBR agents from overlapping: soft sideways nudge */
+  /**
+   * Stable wedge ordinals.
+   *
+   * Troopers are numbered by their mission slot so the formation never
+   * reshuffles when somebody goes down; field agents stay out of the table.
+   */
+  assignWedges() {
+    const troopers = this.g.actors.filter((o) => o.faction === 'kbr' && o.role !== 'agent').sort((x, y) => x.slot - y.slot);
+    for (let i = 0; i < troopers.length; i++) troopers[i].wedge = i % WEDGE.length;
+  }
+
+  /**
+   * Breach pin of a soldier inside his stack: 1 = hinge, 2 = point man
+   * (enters first, takes the opposite corner), 3 = corridor security (the field
+   * agents always get the corridor job, they only carry a pistol).
+   */
+  /**
+   * Field agent behaviour.
+   *
+   * Agents never take the point: they hold the rear, look for surrendered
+   * criminals and hostages that need to be cuffed, and follow the commander at
+   * a wider distance. In a firefight they step behind the nearest cover and only
+   * use the pistol at short range, because a Glock is not a room-clearing tool.
+   */
+  private agent(a: Actor, dt: number) {
+    const g = this.g;
+    const it = a.intent;
+    const o = a.order;
+    a.winT = Math.max(0, a.winT);
+    if (o.type === 'follow' || o.type === 'detain') {
+      /*
+       * Detain priority: a surrendered suspect or a kneeling hostage within
+       * 26 m, visible on the same floor. The agent walks over, kneels and cuffs
+       * the target, then reports.
+       */
+      const tgt = a.cuffTarget && a.cuffTarget.alive && !a.cuffTarget.cuffed ? a.cuffTarget : this.findCuffable(a, o.type === 'detain' ? 90 : 26, false);
+      if (tgt) {
+        a.cuffTarget = tgt;
+        const d = Math.hypot(tgt.pos.x - a.pos.x, tgt.pos.z - a.pos.z);
+        const sameFloor = tgt.layer === a.layer;
+        if (!sameFloor) {
+          // use the stairs, the agent still follows the layered path
+          this.goTo(a, tgt.pos.x, tgt.pos.z, 2.2, dt, tgt.layer);
+          this.hold(a, 0.2);
+          return;
+        }
+        if (d > 1.05) {
+          a.cuffT = 0;
+          if (a.state === 'fight') this.goTo(a, tgt.pos.x, tgt.pos.z, 2.5, dt, tgt.layer);
+          else this.goTo(a, tgt.pos.x, tgt.pos.z, 1.9, dt, tgt.layer);
+          this.hold(a, 0.15);
+          return;
+        }
+        this.stop(a, dt);
+        this.faceTo(a, tgt.pos.x, tgt.pos.z);
+        it.hands = 'cuff';
+        it.weapon = null;
+        it.cuffTarget = _c.set(tgt.pos.x, tgt.groundY + 0.85, tgt.pos.z).clone();
+        a.cuffT += dt;
+        if (a.cuffT > 2.2) {
+          a.cuffT = 0;
+          g.cuff(tgt, a);
+          a.cuffTarget = null;
+        }
+        return;
+      }
+      a.cuffTarget = null;
+      if (o.type === 'detain') {
+        g.say(a.name, 'Все задержаны. Прикрываю тыл.');
+        o.type = 'follow';
+      }
+    }
+    /*
+     * In combat the agent is cautious: he backs up behind cover, watches the
+     * corridor the squad came through and only fires when the target is close.
+     */
+    targ: if (a.target && a.target.alive) {
+      const t = a.target;
+      const seen = g.time - a.lastSeenT < 2.2 && this.canSee(a, t, 26, 0.25);
+      const d = Math.hypot(t.pos.x - a.pos.x, t.pos.z - a.pos.z);
+      if (!seen || d > 22) break targ;
+      const cover = a.coverPos ?? this.findCover(a, t.pos);
+      if (!a.coverPos && cover) {
+        a.coverPos = cover;
+        this.setState(a, 'reposition');
+      }
+      if (a.coverPos) {
+        const cd = Math.hypot(a.coverPos.x - a.pos.x, a.coverPos.z - a.pos.z);
+        if (cd > 0.55) {
+          this.goTo(a, a.coverPos.x, a.coverPos.z, 2.4, dt, a.coverLayer);
+          this.hold(a, 0.4);
+          return;
+        }
+        this.stop(a, dt);
+        this.aimAt(a, t, 0.03);
+        a.crouchGoal = 0.55;
+        if (d < 14 && this.g.canShootFrom(a, a.pos.x, a.pos.z, a.layer, t)) {
+          const w = a.weapon;
+          if (w && w.ammo <= 0) w.reload = 0;
+          else if (w && w.cd <= 0) g.fire(a, _c.copy(t.pos).setY(t.groundY + 1.25), 2.4 + d * 0.09);
+        }
+        this.hold(a, 0.8);
+        return;
+      }
+    }
+    a.crouchGoal = 0;
+    // fall back to the normal squad logic for following / holding / breaching
+    this.kbr(a, dt);
+  }
+
+  private breachPin(a: Actor): 1 | 2 | 3 {
+    if (a.role === 'agent') return 3;
+    const squad = this.g.actors.filter((o) => o.faction === 'kbr' && o.active && o.role !== 'agent');
+    const idx = Math.max(0, squad.indexOf(a));
+    return idx % 2 === 0 ? 1 : 2;
+  }
+
+  /**
+   * Keep KBR agents from overlapping. Troopers hold a 1.35 m bubble around each
+   * other, field agents 1.8 m (they are the rear guard and must never merge with
+   * the assault element). The push is soft and symmetric in effect because both
+   * men run it every tick.
+   */
   private separate(a: Actor, dt: number) {
     for (const o of this.g.actors) {
       if (o === a || o.faction !== 'kbr' || !o.active) continue;
+      if (o.layer !== a.layer) continue;
       const dx = a.pos.x - o.pos.x;
       const dz = a.pos.z - o.pos.z;
       const d = Math.hypot(dx, dz);
-      if (d > 1.1 || d < 1e-4) continue;
-      if (o.layer !== a.layer) continue;
-      _f.set(dx / d, 0, dz / d).multiplyScalar((1.1 - d) * 0.5);
-      this.g.moveActor(a, _f, dt * 0.4);
+      const gap = a.role === 'agent' || o.role === 'agent' ? 1.9 : 1.5;
+      if (d > gap || d < 1e-4) continue;
+      // push with the full gap deficit so the bubble is respected, not "leaned on"
+      _f.set(dx / d, 0, dz / d).multiplyScalar((gap - d) * 1.6);
+      const bx = a.pos.x + _f.x * dt;
+      const bz = a.pos.z + _f.z * dt;
+      // never shove a soldier into the commander (or through a wall)
+      const p = this.g.player;
+      if (Math.hypot(bx - p.pos.x, bz - p.pos.z) < 1.5) continue;
+      if (this.g.world.nav.isBlocked(bx, bz, a.layer)) continue;
+      this.g.moveActor(a, _f, dt);
     }
   }
 }

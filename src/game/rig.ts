@@ -9,7 +9,7 @@ const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
 export type Region = 'head' | 'torso' | 'armL' | 'armR' | 'legL' | 'legR';
 
 export interface Look {
-  kind: 'kbr' | 'crim' | 'civ' | 'coord' | 'player';
+  kind: 'kbr' | 'agent' | 'crim' | 'civ' | 'coord' | 'player';
   skin: number;
   shirt: number;
   pants: number;
@@ -38,6 +38,23 @@ export function randomLook(kind: Look['kind'], rng: Rng): Look {
       helmet: kind === 'player' ? 0x20262b : 0x252c32,
       glove: 0x121212,
       shoe: 0x0e0e0f,
+    };
+  /*
+   * KBR field agent: no helmet, no plate carrier over the whole chest - a
+   * shirt, trousers and a tactical vest thrown on top, sometimes an unbuttoned
+   * jacket. Reads instantly as "different from the assault troops".
+   */
+  if (kind === 'agent')
+    return {
+      kind,
+      skin,
+      shirt: rng.pick([0xa9b4bc, 0xd6d2c6, 0x8d9aa6, 0xc0b8a4]),
+      pants: rng.pick([0x2f3439, 0x3b3f44, 0x4a4640]),
+      vest: rng.pick([0x23282c, 0x2c2f26, 0x1e2124]),
+      jacket: rng.chance(0.55) ? rng.pick([0x33383c, 0x2a2e33, 0x3d3a33]) : undefined,
+      hair: rng.pick([0x1a1512, 0x3a2a1c, 0x6a5a4a]),
+      glove: 0x151515,
+      shoe: 0x141414,
     };
   if (kind === 'crim')
     return {

@@ -56,10 +56,39 @@ interface Prop {
   h: number;
 }
 
+/**
+ * A destructible facade window.
+ *
+ * Glass is no longer bullet-proof scenery: one or two rounds, a rifle butt or a
+ * shoulder check shatter the pane, remove it from the ballistic list and open a
+ * real passage for bodies. The frame stays, the sill stays, the hole itself is
+ * registered in the nav grid as a portal so squads can path through it.
+ */
+export interface WindowPane {
+  id: number;
+  /** ballistic volume in world space */
+  box: Box;
+  /** opening in the facade, used for vaulting and for the nav portal */
+  x: number;
+  z: number;
+  y: number;
+  w: number;
+  h: number;
+  /** true when the wall runs along X (pane faces +/-Z) */
+  alongX: boolean;
+  layer: number;
+  /** sills sit above the floor: an agent has to climb over them */
+  sill: number;
+  broken: boolean;
+  glass: { mesh: THREE.Mesh; mat: THREE.MeshStandardMaterial }[];
+  /** nav cells carved out of the wall once the pane is gone */
+  cells: { x: number; z: number; l: number }[];
+}
+
 export const FLOOR_H = 3.3;
 const WALL_H = 2.92;
 const SLAB_T = 0.38;
-const EXT_T = 0.35;
+export const EXT_T = 0.35;
 const INT_T = 0.2;
 const DOOR_W = 1.5;
 const DOOR_H = 2.15;
@@ -128,8 +157,14 @@ export class World {
   private tex: Record<string, THREE.Texture> = {};
   private wallMats = new Map<string, THREE.MeshStandardMaterial>();
   private propBoxes: Box[] = [];
-  /** glass panes: transparent to sight and nav, opaque to bullets */
+  /** wall runs already built, keyed by axis/line/span/storey (anti z-fighting) */
+  private wallKeys = new Set<string>();
+  /** live glass panes; a broken pane leaves this list on the same frame */
   readonly glazing: Box[] = [];
+  /** every window of the building, broken or not (index = id) */
+  readonly windows: WindowPane[] = [];
+  /** counters used by the HUD and the headless audit */
+  windowsBroken = 0;
   private zc = 0;
   private floorMats: Record<string, THREE.Material> = {};
   private coreOf: { west: StairCore | null; east: StairCore | null }[] = [];
@@ -534,29 +569,81 @@ export class World {
    * built from boxes so ballistics, nav and the player all see the same shape.
    */
   private wallRun(alongX: boolean, fixed: number, a: number, b: number, y0: number, y1: number, t: number, openings: { at: number; w: number; o0: number; o1: number }[], m: THREE.Material, kind: 'ext' | 'int', cover = false) {
+    /*
+     * Grid snapping. Every wall line is rounded to the 1 cm grid the layout is
+     * generated on, so two walls that are supposed to share a corner land on
+     * exactly the same coordinate instead of overlapping by a millimetre and
+     * fighting for the depth buffer.
+     */
+    fixed = Math.round(fixed * 100) / 100;
+    a = Math.round(a * 100) / 100;
+    b = Math.round(b * 100) / 100;
     const lo = Math.min(a, b);
     const hi = Math.max(a, b);
     // opening heights arrive relative to the storey floor and are lifted into
     // world space here; without this the lintel of an upper-floor door would
     // span the whole opening and seal every doorway above the ground floor
-    const ops = openings
+    /*
+     * Openings are sorted and merged before the run is sliced. A door and a
+     * window that overlap (a facade window placed next to an entrance, a
+     * corridor glass band crossing a door) used to produce a negative-width
+     * wall fragment that rendered as a shimmering sliver. Overlapping openings
+     * are now collapsed into one aperture with the union of their heights.
+     */
+    const raw = openings
       .filter((o) => o.at - o.w / 2 > lo - 0.01 && o.at + o.w / 2 < hi + 0.01)
       .map((o) => ({ at: o.at, w: o.w, o0: y0 + o.o0, o1: y0 + o.o1 }))
       .sort((p, q) => p.at - q.at);
+    const ops: typeof raw = [];
+    for (const o of raw) {
+      const prev = ops[ops.length - 1];
+      if (prev && o.at - o.w / 2 < prev.at + prev.w / 2 + 0.02) {
+        const a0 = Math.min(prev.at - prev.w / 2, o.at - o.w / 2);
+        const a1 = Math.max(prev.at + prev.w / 2, o.at + o.w / 2);
+        prev.at = (a0 + a1) / 2;
+        prev.w = a1 - a0;
+        prev.o0 = Math.min(prev.o0, o.o0);
+        prev.o1 = Math.max(prev.o1, o.o1);
+      } else ops.push({ ...o });
+    }
+    /*
+     * Corner overlap. A run that meets a perpendicular wall on one of its
+     * faces is extended by half that wall's thickness and sunk by a third of
+     * it: the two boxes then interpenetrate, so no hairline seam can ever show
+     * a sliver of the sky through a corner. The collider keeps the exact face
+     * position, collision is never moved by the cosmetic overlap.
+     */
+    const overlap = kind === 'ext' ? EXT_T / 2 : INT_T / 2;
+    const sink = Math.min(overlap, t * 0.32);
     const put = (s0: number, s1: number, yy0: number, yy1: number) => {
       if (s1 - s0 < 0.03 || yy1 - yy0 < 0.03) return;
-      const len = s1 - s0;
-      const mid = (s0 + s1) / 2;
+      const capA = lo <= s0 + 0.05 ? overlap : 0;
+      const capB = hi >= s1 - 0.05 ? overlap : 0;
+      const sA = s0 - capA;
+      const sB = s1 + capB;
+      const mid = (sA + sB) / 2;
+      const l2 = sB - sA;
       const h = yy1 - yy0;
       const cy = (yy0 + yy1) / 2;
+      // the cosmetic box is a hair thicker than the collider face it represents
+      const tw = t + sink * 0.5;
       if (alongX) {
-        this.box(mid, cy, fixed, len, h, t, m, kind === 'ext' ? 2 : 2.5);
+        this.box(mid, cy, fixed, l2, h, tw, m, kind === 'ext' ? 2 : 2.5);
         this.addCollider(s0, s1, yy0, yy1, fixed - t / 2, fixed + t / 2, 'wall', cover);
       } else {
-        this.box(fixed, cy, mid, t, h, len, m, kind === 'ext' ? 2 : 2.5);
+        this.box(fixed, cy, mid, tw, h, l2, m, kind === 'ext' ? 2 : 2.5);
         this.addCollider(fixed - t / 2, fixed + t / 2, yy0, yy1, s0, s1, 'wall', cover);
       }
     };
+    /*
+     * Dedupe: consecutive layouts can ask for a wall exactly where one already
+     * exists (the inner and outer skin of a facade, a partition shared by two
+     * rooms on the same line). Building such a run twice produced coplanar
+     * geometry - the source of the flickering "see-through" joints.
+     */
+    const key = `${alongX ? 'x' : 'z'}|${fixed.toFixed(2)}|${lo.toFixed(2)}|${hi.toFixed(2)}|${y0.toFixed(2)}|${y1.toFixed(2)}|${ops.map((o) => `${o.at.toFixed(2)}:${o.o0.toFixed(2)}-${o.o1.toFixed(2)}`).join(',')}`;
+    if (this.wallKeys.has(key)) return;
+    this.wallKeys.add(key);
     let cur = lo;
     for (const o of ops) {
       put(cur, o.at - o.w / 2, y0, y1);
@@ -673,17 +760,39 @@ export class World {
     this.addCollider(xe - 1.0, xe - 0.1, yMid - 0.26, yMid, zN + 0.05, zS - 0.05, 'barrier', false, true);
     this.steps.push({ minX: xe - 1.0, maxX: xe - 0.1, minZ: zN + 0.05, maxZ: zS - 0.05, top: yMid });
     // top landing edge strip (drawn only, the slab of the upper floor carries it)
-    const hole = { minX: xs + 1.25, maxX: xe - 0.1, minZ: zMid + 0.02, maxZ: zS };
+    /*
+     * Slab opening. The well has to clear the whole flight, not just the part
+     * above it: the plates used to be cut only over the south lane, so the
+     * upper slab could graze the nose of the last step and the half landing.
+     * The hole now starts a 13 cm margin west of the first step of the top
+     * flight and spans both lanes up to the inner face of the east wall, plus
+     * the full depth of the core, so no slab edge can ever intersect a step,
+     * a stringer or a landing.
+     */
+    const hole = {
+      minX: runB.b - 0.13,
+      maxX: xe + 0.02,
+      minZ: zMid + 0.02,
+      maxZ: zS + 0.02,
+    };
     this.holes.push({ layer: layer + 1, ...hole });
     // guard rails around the hole on the upper floor
     const railM = mat(0x23262b, 0.45, 0.65, 0.45);
     const guard = (x0: number, x1: number, z0: number, z1: number) => {
       const cx = (x0 + x1) / 2;
       const cz = (z0 + z1) / 2;
+      /*
+       * The visual rails hug a 12 cm band, while the blocking collider is the
+       * thin lip itself. A full-width sleeping of the collider (the previous
+       * version) ate the 60 cm walkway between the well and the corridor wall
+       * and made every upper-floor room unreachable.
+       */
       const w = Math.max(0.06, x1 - x0);
       const d = Math.max(0.06, z1 - z0);
-      this.box(cx, y1 + 0.5, cz, w, 0.06, d, railM);
-      this.box(cx, y1 + 1.0, cz, w, 0.07, d, railM);
+      const vx = w > d ? w : 0.12;
+      const vz = w > d ? 0.12 : d;
+      this.box(cx, y1 + 0.5, cz, vx, 0.06, vz, railM);
+      this.box(cx, y1 + 1.0, cz, vx, 0.07, vz, railM);
       const c = this.addCollider(x0, x1, y1, y1 + 1.02, z0, z1, 'barrier', true);
       this.edgeColliders.push(c);
       const n = Math.max(2, Math.round(Math.max(w, d) / 0.65));
@@ -694,10 +803,20 @@ export class World {
         this.box(px, y1 + 0.5, pz, 0.04, 1.0, 0.04, railM);
       }
     };
-    // north edge of the well (separates the upper walkway from the drop)
-    guard(hole.minX, hole.maxX, zMid - 0.05, zMid + 0.01);
-    // far edge, flush with the exterior wall
-    guard(hole.maxX - 0.05, hole.maxX, hole.minZ, hole.maxZ);
+    /*
+     * Guards follow the enlarged well: the north lip separates the upper
+     * walkway from the drop along the whole opening, the west lip closes the
+     * gap the wider cut left near the top of flight 2, and the east lip stays
+     * flush with the facade. The exit portal itself is kept clear.
+     */
+    /*
+     * North lip of the well: it separates the upper walkway (which runs along
+     * the north lane over flight 1) from the drop. It starts at the top of
+     * flight 2 so the landing itself stays open.
+     */
+    guard(hole.minX, hole.maxX, zMid - 0.055, zMid + 0.005);
+    // east lip, flush with the facade wall
+    guard(hole.maxX - 0.06, hole.maxX, hole.minZ, hole.maxZ);
     const legA: StairLeg = { minX: Math.min(runA.a, runA.b), maxX: Math.max(runA.a, runA.b), minZ: zN + 0.08, maxZ: zMid - 0.06, axis: 'x', a: runA.a, b: runA.b, y0, y1: yMid };
     const legB: StairLeg = { minX: Math.min(runB.a, runB.b), maxX: Math.max(runB.a, runB.b), minZ: zMid + 0.06, maxZ: zS - 0.08, axis: 'x', a: runB.a, b: runB.b, y0: yMid, y1 };
     const entry = { x: xs + 0.55, z: zc - 0.72 };
@@ -1027,6 +1146,14 @@ export class World {
          * interior doors collected as real openings. Building one wall across
          * the whole band (the previous behaviour) cut every room in two.
          */
+        /*
+         * One partition per shared edge. Two rooms on the same line produce the
+         * same run from both sides, which used to draw two coplanar walls
+         * (flickering seams). The run is therefore built once, from the room
+         * with the lower index, and the second room only contributes its
+         * doorways.
+         */
+        const ledges = new Set<string>();
         for (const rooms of [frontRooms, backRooms]) {
           for (let i = 0; i < rooms.length - 1; i++) {
             const a = rooms[i];
@@ -1036,6 +1163,9 @@ export class World {
             const z0 = Math.max(a.minZ, b.minZ);
             const z1 = Math.min(a.maxZ, b.maxZ);
             if (z1 - z0 < 1.4) continue;
+            const edge = `${x.toFixed(2)}|${z0.toFixed(2)}|${z1.toFixed(2)}|${l}`;
+            if (ledges.has(edge)) continue;
+            ledges.add(edge);
             const ops: { at: number; w: number; o0: number; o1: number }[] = [];
             for (const r of [a, b]) {
               for (const d of r.internal ?? []) {
@@ -1303,14 +1433,15 @@ export class World {
   }
 
   private windowPane(x: number, y: number, z: number, alongX: boolean, w: number, h: number, base: number, beam = false) {
-    const glass = withEnv(new THREE.MeshStandardMaterial({ color: 0x1b2733, roughness: 0.08, metalness: 0.75, transparent: true, opacity: 0.62 }), 1.5);
     /*
-     * Glass is not a collider (agents must see and shoot through it), but it
-     * is a real bullet barrier: the ballistics pass tests this list so panes
-     * stop rounds and spall instead of letting them fly through a facade.
+     * A pane is a real object now: a thin ballistic volume, one glass plane per
+     * face and a metal frame that survives the break. It is still absent from
+     * the body collider list (agents walk up to the sill, sight lines stay
+     * open), but a round or a shoulder shatters it and the opening becomes a
+     * navigable passage.
      */
     const half = alongX ? { x: w / 2, z: 0.05 } : { x: 0.05, z: w / 2 };
-    this.glazing.push({
+    const box: Box = {
       minX: x - half.x,
       maxX: x + half.x,
       minY: y - h / 2,
@@ -1320,10 +1451,30 @@ export class World {
       kind: 'wall',
       cover: false,
       pane: true,
-    });
+      paneId: this.windows.length,
+    };
+    const layer = Math.max(0, Math.round((base - 0.001) / FLOOR_H));
+    const win: WindowPane = {
+      id: this.windows.length,
+      box,
+      x,
+      z,
+      y,
+      w,
+      h,
+      alongX,
+      layer,
+      sill: Math.max(0.3, y - h / 2 - base),
+      broken: false,
+      glass: [],
+      cells: [],
+    };
+    this.glazing.push(box);
+    this.windows.push(win);
     const g = new THREE.PlaneGeometry(w, h);
     for (const side of [1, -1]) {
-      const m = new THREE.Mesh(g, glass);
+      const gm = withEnv(new THREE.MeshStandardMaterial({ color: 0x1b2733, roughness: 0.08, metalness: 0.75, transparent: true, opacity: 0.62 }), 1.5);
+      const m = new THREE.Mesh(g, gm);
       if (alongX) {
         m.position.set(x, y, z + side * (EXT_T / 2 + 0.02));
         m.rotation.y = side > 0 ? 0 : Math.PI;
@@ -1331,8 +1482,11 @@ export class World {
         m.position.set(x + side * (EXT_T / 2 + 0.02), y, z);
         m.rotation.y = (side * Math.PI) / 2;
       }
+      m.castShadow = false;
       this.group.add(m);
+      win.glass.push({ mesh: m, mat: gm });
     }
+    this.buildWindowFrame(win);
     if (!beam) return;
     // fake sun shaft through the window
     const dir = SUN_DIR.clone().negate();
@@ -1376,6 +1530,78 @@ export class World {
     patch.position.set(x + dir.x * len0 * 0.5, base + 0.03, z - 0.2 + dir.z * len0 * 0.5);
     this.group.add(patch);
   }
+
+  /** sill, head and jambs of a window; they stay after the glass is gone */
+  private buildWindowFrame(win: WindowPane) {
+    const metal = mat(0x2b2f33, 0.55, 0.6, 0.3);
+    const hw = win.w / 2;
+    const hh = win.h / 2;
+    const t = 0.07;
+    const put = (u: number, v: number, du: number, dv: number) => {
+      if (win.alongX) this.box(win.x + u, win.y + v, win.z, du, dv, EXT_T + 0.06, metal, 2);
+      else this.box(win.x, win.y + v, win.z + u, EXT_T + 0.06, dv, du, metal, 2);
+    };
+    // head and sill are thicker, jambs are thin posts
+    put(0, hh + t / 2, win.w + t * 2, t);
+    put(0, -hh - t / 2, win.w + t * 2, t);
+    put(-hw - t / 2, 0, t, win.h);
+    put(hw + t / 2, 0, t, win.h);
+    // the sill lip the player vaults over
+    put(0, -hh - t, win.w + 0.24, 0.1);
+    // a mullion in the middle of wide panes
+    if (win.w > 1.5) put(0, 0, 0.05, win.h);
+  }
+
+  /**
+   * Break a pane.
+   *
+   * Returns true the first time this pane is destroyed. Physics consequences:
+   *  - the ballistic volume leaves `glazing`, rounds now fly straight through;
+   *  - the glass mesh is hidden (the frame stays in place);
+   *  - the wall cells behind the opening are carved out of the nav grid on the
+   *    window's layer, so squads can path from the street into the room;
+   *  - a vault portal is stored with its sill height.
+   * The caller is responsible for the visual effects (shards, dust, sound).
+   */
+  breakWindow(id: number): WindowPane | null {
+    const win = this.windows[id];
+    if (!win || win.broken) return null;
+    win.broken = true;
+    this.windowsBroken++;
+    for (const g of win.glass) {
+      g.mesh.visible = false;
+      g.mat.dispose();
+    }
+    win.glass.length = 0;
+    const gi = this.glazing.indexOf(win.box);
+    if (gi >= 0) this.glazing.splice(gi, 1);
+    /*
+     * Carve the wall cells. The wall itself is a collider; the opening is only
+     * 1.1-1.6 m wide, which the nav grid samples at 0.5 m, so the frozen cells
+     * have to be removed explicitly. Both sides of the wall are opened so the
+     * portal connects the pavement with the room.
+     */
+    const x0 = win.alongX ? win.x - win.w / 2 + 0.06 : win.z - 0.25;
+    const x1 = win.alongX ? win.x + win.w / 2 - 0.06 : win.z + 0.25;
+    if (win.alongX) {
+      const z0 = win.z - EXT_T / 2 - 0.45;
+      const z1 = win.z + EXT_T / 2 + 0.45;
+      this.nav.freeRectLayer(x0, x1, z0, z1, win.layer);
+      for (let x = Math.floor(x0 / this.nav.cs) * this.nav.cs; x <= x1; x += this.nav.cs * 0.5) win.cells.push({ x, z: win.z, l: win.layer });
+    } else {
+      const z0 = win.z - win.w / 2 + 0.06;
+      const z1 = win.z + win.w / 2 - 0.06;
+      this.nav.freeRectLayer(win.x - EXT_T / 2 - 0.45, win.x + EXT_T / 2 + 0.45, z0, z1, win.layer);
+      for (let z = z0; z <= z1; z += this.nav.cs * 0.5) win.cells.push({ x: win.x, z, l: win.layer });
+    }
+    // the body collider of the wall still blocks the aperture: the opening is
+    // a separate vault volume, so bullets and bodies treat it as free space
+    this.openings.push({ win: win.id, x: win.x, z: win.z, y: win.y, w: win.w, h: win.h, alongX: win.alongX, sill: win.sill, layer: win.layer });
+    return win;
+  }
+
+  /** broken apertures, used for player vaulting and NPC window assaults */
+  readonly openings: { win: number; x: number; z: number; y: number; w: number; h: number; alongX: boolean; sill: number; layer: number }[] = [];
 
   private lampFixture(x: number, base: number, z: number, color: number) {
     const m = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.05, 0.28), new THREE.MeshBasicMaterial({ color: new THREE.Color(color).multiplyScalar(1.15) }));

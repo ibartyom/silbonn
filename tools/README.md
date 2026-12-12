@@ -11,7 +11,17 @@ npx tsx tools/sim-stairs.mts      # a KBR agent receives "ascend" and must reach
 npx tsx tools/sim-nav.mts         # cross-floor path timing + buffer stability
 npx tsx tools/sim-false-surrender.mts  # false surrender -> backup pistol burst = fight
 npx tsx tools/sim-floors.mts      # floor surfaces, ramp heights, open wells
+npx tsx tools/sim-windows.mts     # glass shatters, portal nav, vault end point
+npx tsx tools/sim-seams.mts       # no duplicated/coplanar walls, clear stair wells
+npx tsx tools/sim-squad.mts       # wedge formation, circular defence, breach pins
+npx tsx tools/sim-freeze.mts      # subtitle bursts under load: no hang, no NaN
+npx tsx tools/sim-wounds.mts      # plate decay, grazes, head lethality, downed fire
+npx tsx tools/sim-boot.mts        # squad composition, crate roll, shatter, rig tick
+npx tsx tools/sim-frame.mts       # 1800 real game-loop frames: no NaN, no wedge
 ```
+
+`npm run audit` chains the ten that must stay green on every change; the
+navigation and false-surrender sims are extra diagnostics.
 
 All of them print machine-readable JSON or short prose and exit non-zero on a
 type error. `jsdom` and `tsx` are dev-only dependencies.

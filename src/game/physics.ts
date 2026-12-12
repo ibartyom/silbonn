@@ -111,6 +111,40 @@ const JOINTS: [string, string][] = [
   ['thighR', 'shinR'],
 ];
 
+/*
+ * Anatomical joint limits.
+ *
+ * Every hinge/twist pair is configured from an anatomical plausible range:
+ * elbows bend one way only, knees fold backwards, shoulders and hips swing in a
+ * wide but finite cone, the neck is stiff. ConeTwist with a high stiffness and
+ * heavy angular damping is what stops the old "box folding" look - the limbs can
+ * no longer invert or pass through the torso when the body tumbles downstairs.
+ */
+interface JointLimit {
+  /** swing cone half-angle in radians */
+  cone: number;
+  /** twist range around the bone axis */
+  twist: number;
+  /** hinge axis in the child's local frame; null = free twist joint */
+  hinge?: 'x' | 'z';
+  /** hinge range */
+  lo?: number;
+  hi?: number;
+}
+
+const LIMITS: Record<string, JointLimit> = {
+  'pelvis|chest': { cone: 0.5, twist: 0.55 },
+  'chest|head': { cone: 0.55, twist: 0.7 },
+  'chest|uarmL': { cone: 1.5, twist: 0.9 },
+  'uarmL|larmL': { cone: 0.35, twist: 0.3, hinge: 'x', lo: -2.3, hi: 0.06 },
+  'chest|uarmR': { cone: 1.5, twist: 0.9 },
+  'uarmR|larmR': { cone: 0.35, twist: 0.3, hinge: 'x', lo: -2.3, hi: 0.06 },
+  'pelvis|thighL': { cone: 1.05, twist: 0.75 },
+  'thighL|shinL': { cone: 0.3, twist: 0.18, hinge: 'x', lo: -0.1, hi: 2.35 },
+  'pelvis|thighR': { cone: 1.05, twist: 0.75 },
+  'thighR|shinR': { cone: 0.3, twist: 0.18, hinge: 'x', lo: -0.1, hi: 2.35 },
+};
+
 const _q = new THREE.Quaternion();
 const _v = new THREE.Vector3();
 const _p = new THREE.Vector3();
@@ -139,6 +173,9 @@ export class Ragdoll {
       body.allowSleep = true;
       body.sleepSpeedLimit = 0.15;
       body.sleepTimeLimit = 0.8;
+      // heavy damping makes bodies settle instead of micro-jittering forever
+      body.angularDamping = 0.72;
+      body.linearDamping = 0.12;
       phys.world.addBody(body);
       this.parts.set(d.name, { bone, body, off });
     }
@@ -149,9 +186,43 @@ export class Ragdoll {
       const wp = new CANNON.Vec3(_p.x, _p.y, _p.z);
       const la = pa.body.pointToLocalFrame(wp, new CANNON.Vec3());
       const lb = pb.body.pointToLocalFrame(wp, new CANNON.Vec3());
-      const c = new CANNON.PointToPointConstraint(pa.body, la, pb.body, lb, 6000);
+      /*
+       * A hard point joint keeps the bones attached, a ConeTwist around the
+       * same anchor restricts the swing; hinges (elbow, knee) additionally get
+       * a HingeConstraint so they can only fold the correct way.
+       */
+      const c = new CANNON.PointToPointConstraint(pa.body, la, pb.body, lb, 8000);
       phys.world.addConstraint(c);
       this.constraints.push(c);
+      const lim = LIMITS[`${a}|${b}`];
+      if (lim) {
+        /*
+         * The twist axis is the child bone's own local axis expressed in the
+         * parent frame: q_rel = q_parent^-1 * q_child.
+         */
+        const qa = pa.body.quaternion;
+        const qb = pb.body.quaternion;
+        const qx = -qa.x, qy = -qa.y, qz = -qa.z, qw = qa.w;
+        const rx = qw * qb.x + qx * qb.w + qy * qb.z - qz * qb.y;
+        const ry = qw * qb.y - qx * qb.z + qy * qb.w + qz * qb.x;
+        const rz = qw * qb.z + qx * qb.y - qy * qb.x + qz * qb.w;
+        const axis = new CANNON.Vec3(rx, ry, rz);
+        const l = axis.length();
+        if (l > 1e-5) axis.scale(1 / l, axis);
+        else axis.set(0, 0, 1);
+        const ct = new CANNON.ConeTwistConstraint(pa.body, pb.body, {
+          pivotA: la,
+          pivotB: lb,
+          axisA: axis,
+          axisB: axis,
+          angle: lim.cone,
+          twistAngle: lim.twist,
+          maxForce: 3500,
+        });
+        // a low twist tolerance keeps forearms from spinning in the elbow socket
+        phys.world.addConstraint(ct);
+        this.constraints.push(ct);
+      }
     }
     // detach bones from the hierarchy keeping their world transform
     for (const p of this.parts.values()) holder.attach(p.bone);

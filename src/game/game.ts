@@ -1,12 +1,12 @@
 import * as THREE from 'three';
 import { Engine } from './engine';
-import { World, FLOOR_H, type Entrance, type Room } from './world';
+import { World, FLOOR_H, EXT_T, type Entrance, type Room } from './world';
 import { Physics, Ragdoll } from './physics';
 import { Effects } from './effects';
 import { Actor, type GameApi, type Faction, type Archetype } from './actor';
 import { AI } from './ai';
 import { Rig, randomLook, type HitRegion } from './rig';
-import { WeaponInstance } from './weapons';
+import { WeaponInstance, type WeaponKind } from './weapons';
 import { ui, type Seg, type Settings, type Marker } from './store';
 import { Rng, clamp, damp, dampAngle, angDiff, lerp, smooth, rayBox, raySeg, pushCircle } from './util';
 
@@ -15,8 +15,12 @@ const RELOAD_T = 2.3;
 /** vertical tolerance for stepping onto a kerb / stair step */
 const STEP_LIP = 0.34;
 const CALLSIGNS = ['Альфа', 'Браво', 'Чарли', 'Дельта', 'Эхо'];
+const AGENT_CALLSIGNS = ['Ковач', 'Райт'];
 
-type Interact = { type: 'talk' | 'order' | 'cuff'; actor: Actor; d: number };
+type Interact =
+  | { type: 'talk' | 'order' | 'cuff'; actor: Actor; d: number; win?: undefined; crate?: undefined }
+  | { type: 'window'; win: number; d: number; actor?: undefined; crate?: undefined }
+  | { type: 'crate'; d: number; actor?: undefined; win?: undefined };
 
 const _a = V();
 const _b = V();
@@ -49,7 +53,15 @@ export class Game implements GameApi {
   private mdx = 0;
   private mdy = 0;
   private lmb = false;
+  /** right mouse button: hold to aim */
+  private rmb = false;
   private fireBuf = 0;
+  /** true while the tactical run is actually moving the commander */
+  private sprintAllowed = false;
+  /** KBR close-protection element */
+  squad: Actor[] = [];
+  /** tactical weapon crate parked next to the KBR cars */
+  crate: { group: THREE.Group; pos: THREE.Vector3; opened: boolean; guns: WeaponKind[] } | null = null;
   private rain!: THREE.LineSegments;
   private rainPos!: Float32Array;
   private camPos = V(0, 1.7, 0);
@@ -64,10 +76,11 @@ export class Game implements GameApi {
   private endT = -1;
   private briefed = false;
   private interact: Interact | null = null;
-  private stats = { shots: 0, hits: 0, crimKilled: 0, crimArrested: 0, hostKilled: 0, hostSaved: 0, agentsLost: 0, excess: 0, friendly: 0, start: 0 };
+  private stats = { shots: 0, hits: 0, crimKilled: 0, crimArrested: 0, hostKilled: 0, hostSaved: 0, agentsLost: 0, excess: 0, friendly: 0, glass: 0, start: 0 };
   private nCrim = 0;
   private nHost = 0;
-  private ps = {
+  /** frame rate of the idle/play loop, exported through a helper for tools */
+  ps = {
     yaw: 0,
     pitch: 0,
     drawn: 0,
@@ -102,6 +115,17 @@ export class Game implements GameApi {
     vy: 0,
     grounded: true,
     floor: 0,
+    legHurt: 0,
+    limp: 0,
+    sprint: 0,
+    wantRun: false,
+    stamina: 1,
+    runLock: 0,
+    yard: null as { x: number; z: number } | null,
+    loadout: false,
+    loadoutSel: 0,
+    crawlT: 0,
+    plate: 100,
   };
 
   constructor(public canvas: HTMLCanvasElement) {
@@ -145,6 +169,14 @@ export class Game implements GameApi {
       this.fx.dispose();
       for (const a of this.actors) a.weapon?.model.group.removeFromParent();
       this.pw?.model.group.removeFromParent();
+      // the tactical crate belongs to the mission, not to the game instance
+      this.crate?.group.removeFromParent();
+      this.crate = null;
+      this.squad = [];
+      this.sayQueue.length = 0;
+      this.sayHold = 0;
+      this.sayDedup.clear();
+      ui.set({ loadout: null });
     }
   }
 
@@ -166,7 +198,7 @@ export class Game implements GameApi {
     this.failT = -1;
     this.endT = -1;
     this.briefed = false;
-    this.stats = { shots: 0, hits: 0, crimKilled: 0, crimArrested: 0, hostKilled: 0, hostSaved: 0, agentsLost: 0, excess: 0, friendly: 0, start: 0 };
+    this.stats = { shots: 0, hits: 0, crimKilled: 0, crimArrested: 0, hostKilled: 0, hostSaved: 0, agentsLost: 0, excess: 0, friendly: 0, glass: 0, start: 0 };
     const w = this.world;
 
     // player
@@ -180,16 +212,30 @@ export class Game implements GameApi {
     pa.weapon = this.pw;
     Object.assign(this.ps, { yaw: 0, pitch: 0, drawn: 0, wantDrawn: false, aim: 0, reloadT: -1, magDropped: false, down: false, trauma: 0, hitFlash: 0, concuss: 0, kickP: 0, kickY: 0, eDown: false, cuff: null, wheelOpen: false, deadT: 0, suppress: 0, layer: 0, yOff: 0, vy: 0, grounded: true, floor: 0 });
 
-    // squad
+    /*
+     * Squad composition. The close-protection team is not a uniform row of
+     * riflemen anymore: the KBR group is a mix of assault troopers (helmet, full
+     * plate carrier, long gun) and one or two field agents (shirt, trousers,
+     * tactical vest thrown over) who only carry the Glock and are scripted to
+     * stay at the back, watch the rear and take care of hostages.
+     */
     const n = this.settings.agents;
+    const nAgents = n >= 4 ? 2 : 1;
+    this.squad = [];
     for (let i = 0; i < n; i++) {
-      const p = w.spawn.clone().add(V((i - (n - 1) / 2) * 1.8, 0, 2.6 + (i % 2) * 0.7));
-      const a = this.makeActor('kbr', 'kbr', p, Math.PI);
-      a.name = CALLSIGNS[i];
+      const role: 'trooper' | 'agent' = i >= n - nAgents ? 'agent' : 'trooper';
+      const side = i - (n - 1) / 2;
+      const p = w.spawn.clone().add(V(side * 1.8, 0, role === 'agent' ? 4.4 : 2.6 + (i % 2) * 0.7));
+      const a = this.makeActor('kbr', role === 'agent' ? 'agent' : 'kbr', p, Math.PI);
+      a.name = role === 'agent' ? `Агент ${AGENT_CALLSIGNS[i - (n - nAgents)]}` : CALLSIGNS[i];
       a.slot = i;
-      a.weapon = new WeaponInstance('rifle');
+      a.role = role;
+      a.weapon = role === 'agent' ? new WeaponInstance('glock', 0x24262a) : new WeaponInstance('rifle');
+      a.weapon.model.group.visible = false;
       this.engine.scene.add(a.weapon.model.group);
+      this.squad.push(a);
     }
+    this.buildCrate();
     // coordinator
     const c = this.makeActor('coord', 'coord', w.coordPos.clone(), 0);
     c.name = 'Координатор';
@@ -226,7 +272,19 @@ export class Game implements GameApi {
       a.archetype = i === 0 ? 'fighter' : i === 1 ? 'tactician' : rng.pick(arch);
       const brave = a.archetype === 'fighter' ? 18 : a.archetype === 'coward' ? -18 : a.archetype === 'tactician' ? 8 : 0;
       a.morale = clamp([68, 84, 98][this.difficulty] + brave + rng.range(-8, 12), 10, 100);
-      a.weapon = rng.chance(0.66) ? new WeaponInstance('glock', 0x3a3a3c) : new WeaponInstance('smg');
+      /*
+       * Criminal armoury. Archetypes map to a characterful gun: the fighter
+       * carries the old machine pistol, the tactician a modern SMG, the
+       * unstable one a sawed-off that is lethal in a corridor, and the cowards
+       * make do with pistols of varying quality.
+       */
+      const roll = rng.next();
+      let kind: WeaponKind = 'glock';
+      if (a.archetype === 'fighter') kind = roll < 0.45 ? 'sawed' : roll < 0.8 ? 'smg' : 'glock';
+      else if (a.archetype === 'tactician') kind = roll < 0.55 ? 'smg' : roll < 0.8 ? 'carbine' : 'glock';
+      else if (a.archetype === 'unstable') kind = roll < 0.6 ? 'sawed' : 'glock';
+      else kind = roll < 0.5 ? 'glock' : 'heavy';
+      a.weapon = new WeaponInstance(kind, 0x3a3a3c);
       a.weapon.model.group.visible = false;
       this.engine.scene.add(a.weapon.model.group);
       // every armed criminal carries a backup — some will try the false surrender
@@ -252,7 +310,7 @@ export class Game implements GameApi {
     ui.set({ markers: [], prompt: null, dialog: null, wheel: null, subtitle: null, letterbox: 0, report: null });
   }
 
-  private makeActor(faction: Faction, kind: 'player' | 'kbr' | 'crim' | 'civ' | 'coord', pos: THREE.Vector3, yaw: number): Actor {
+  private makeActor(faction: Faction, kind: 'player' | 'kbr' | 'agent' | 'crim' | 'civ' | 'coord', pos: THREE.Vector3, yaw: number): Actor {
     const rig = new Rig(randomLook(kind, this.rng), this.holder);
     const a = new Actor(faction, rig);
     a.pos.copy(pos);
@@ -303,6 +361,7 @@ export class Game implements GameApi {
   private onBlur = () => {
     this.keys.clear();
     this.lmb = false;
+    this.rmb = false;
   };
   private get locked() {
     return document.pointerLockElement === this.canvas;
@@ -316,10 +375,16 @@ export class Game implements GameApi {
     }
   }
   private onLock = () => {
+    /*
+     * The equipment window deliberately releases the pointer: losing the lock
+     * because the crate UI is open must not pop the pause screen behind it.
+     */
+    if (this.ps.loadout) return;
     if (!this.locked && !this.noLock && !this.ended && ['play', 'dialog', 'intro'].includes(this.mode) && !this.paused) {
       this.paused = true;
       this.keys.clear();
       this.lmb = false;
+      this.rmb = false;
       this.ps.eDown = false;
       this.closeWheel(false);
       ui.set({ screen: 'pause' });
@@ -343,6 +408,16 @@ export class Game implements GameApi {
     }
     this.keys.add(e.code);
     const p = this.ps;
+    if (p.loadout) {
+      // the loadout window owns the keyboard while it is open
+      if (e.code === 'KeyE' || e.code === 'Enter' || e.code === 'Space') {
+        e.preventDefault();
+        this.pickLoadout();
+      } else if (e.code === 'Escape') this.closeLoadout();
+      else if (e.code === 'ArrowRight' || e.code === 'KeyD') this.cycleLoadout(1);
+      else if (e.code === 'ArrowLeft' || e.code === 'KeyA') this.cycleLoadout(-1);
+      return;
+    }
     if (e.code === 'Space' || e.code === 'Enter') {
       e.preventDefault();
       if (this.mode === 'intro') this.intro.t = Math.max(this.intro.t, 13);
@@ -351,15 +426,29 @@ export class Game implements GameApi {
     if (this.mode === 'dialog' && e.code === 'KeyE') this.advanceDialog();
     if (this.mode !== 'play' || !this.player.alive) return;
     if (e.code === 'Digit1' && !p.cuff) p.wantDrawn = !p.wantDrawn;
+    /*
+     * Glass melee. With no other interaction in reach, E (or Space) at an
+     * intact window swings the rifle butt and shatters the pane through the
+     * same code path bullets use. Space over a broken window vaults through.
+     */
     if (e.code === 'KeyE' && !p.cuff) {
       p.eDown = true;
       p.eT = 0;
       p.eTarget = this.interact;
+      if (!this.interact) {
+        const intact = this.windowAtHand(false);
+        if (intact !== null) this.breakGlassByHand(intact);
+      }
+    }
+    if (e.code === 'Space' && !p.cuff) {
+      const op = this.windowAtHand(true);
+      if (op !== null) this.vaultWindow(op);
     }
   };
   private onKeyUp = (e: KeyboardEvent) => {
     this.keys.delete(e.code);
     const p = this.ps;
+    if (p.loadout) return;
     if (e.code === 'KeyE' && p.eDown) {
       p.eDown = false;
       if (p.wheelOpen) {
@@ -372,8 +461,14 @@ export class Game implements GameApi {
     }
   };
   private onMouseDown = (e: MouseEvent) => {
+    if (e.button === 2) {
+      // hold RMB to aim; while a window is open it only dismisses nothing
+      if (!this.paused && ui.get().screen === 'game' && this.mode === 'play') this.rmb = true;
+      return;
+    }
     if (e.button !== 0) return;
     if (this.paused || ui.get().screen !== 'game') return;
+    if (this.ps.loadout) return this.pickLoadout();
     if (this.mode === 'dialog') return this.advanceDialog();
     if (this.mode === 'intro') {
       this.intro.t = Math.max(this.intro.t, 13);
@@ -392,6 +487,7 @@ export class Game implements GameApi {
   };
   private onMouseUp = (e: MouseEvent) => {
     if (e.button === 0) this.lmb = false;
+    if (e.button === 2) this.rmb = false;
   };
   private onMouseMove = (e: MouseEvent) => {
     if (this.paused) return;
@@ -402,13 +498,64 @@ export class Game implements GameApi {
   };
 
   // =============== main loop ===============
+  /** longest frame the simulation may integrate, in seconds */
+  private static readonly DT_MAX = 0.05;
+  /** frames slower than this are counted as hitches for the diagnostics line */
+  hitchT = 0;
+  maxFrameMs = 0;
   private loop = (now: number) => {
     this.raf = requestAnimationFrame(this.loop);
-    const dtReal = clamp((now - this.last) / 1000, 0, 0.05);
+    /*
+     * The clock guard has to survive a tab switch, a debugger breakpoint or a
+     * slow GC pause: a huge delta would fling the physics accumulator, the
+     * camera smoothing and every damp() into overshoot in a single step. The
+     * delta is therefore hard-clamped here, not only in update().
+     */
+    const raw = (now - this.last) / 1000;
+    const dtReal = clamp(Number.isFinite(raw) ? raw : 0, 0, Game.DT_MAX);
     this.last = now;
-    if (!this.paused) this.update(dtReal);
+    if (raw > 0.12) this.hitchT = Math.min(3, this.hitchT + 1);
+    if (dtReal > this.maxFrameMs / 1000) this.maxFrameMs = dtReal * 1000;
+    ui.beginFrame();
+    try {
+      if (!this.paused) this.update(dtReal);
+    } catch (err) {
+      /*
+       * A single bad tick (a NaN in a ragdoll, a missing prop) must never kill
+       * the render loop: the exception is contained, counted and the
+       * simulation is repaired on the next frame instead of leaving the player
+       * with a frozen image.
+       */
+      this.frameErrors = Math.min(999, this.frameErrors + 1);
+      if (this.frameErrors <= 3) console.error('[silbonn] update failed', err);
+      this.recover();
+    }
     this.engine.render(this.time);
+    ui.endFrame();
   };
+  /** diagnostics collected by the headless self-check */
+  frameErrors = 0;
+
+  /**
+   * Restore a sane simulation state after a failed tick: every actor keeps its
+   * finite position, transient control state is released and the solver
+   * accumulator is dropped so the next step starts from zero.
+   */
+  private recover() {
+    for (const a of this.actors) {
+      if (!Number.isFinite(a.pos.x) || !Number.isFinite(a.pos.y) || !Number.isFinite(a.pos.z)) {
+        a.pos.copy(this.world.spawn);
+        a.pos.y = 0;
+        a.layer = 0;
+        a.yOff = 0;
+        a.vel.set(0, 0, 0);
+      }
+    }
+    this.ps.concuss = 0;
+    this.ps.trauma = 0;
+    this.ps.suppress = 0;
+    this.sayQueue.length = 0;
+  }
 
   private update(dtReal: number) {
     this.time += dtReal;
@@ -461,14 +608,20 @@ export class Game implements GameApi {
     ui.set({ black: 1, screen: 'game', report: null });
     this.paused = false;
     setTimeout(() => {
-      this.loadMission((Math.random() * 1e9) | 0);
-      this.mode = 'intro';
-      this.intro.t = 0;
-      this.timeScale = 1;
-      this.stats.start = this.time;
-      this.engine.fx.fade.value = 0;
-      this.last = performance.now();
-      ui.set({ black: 0, skipHint: true, letterbox: 0 });
+      try {
+        this.loadMission((Math.random() * 1e9) | 0);
+        this.mode = 'intro';
+        this.intro.t = 0;
+        this.timeScale = 1;
+        this.stats.start = this.time;
+        this.engine.fx.fade.value = 0;
+        this.last = performance.now();
+        ui.set({ black: 0, skipHint: true, letterbox: 0 });
+      } catch (err) {
+        // a generator failure must fall back to a menu, never to a dead screen
+        console.error('[silbonn] mission build failed', err);
+        this.toMenu();
+      }
     }, 80);
   }
 
@@ -476,10 +629,15 @@ export class Game implements GameApi {
     if (document.pointerLockElement) document.exitPointerLock();
     ui.set({ black: 1 });
     setTimeout(() => {
-      this.loadMission((Math.random() * 1e9) | 0);
+      try {
+        this.loadMission((Math.random() * 1e9) | 0);
+      } catch (err) {
+        console.error('[silbonn] menu world build failed', err);
+      }
       this.mode = 'menu';
       this.paused = false;
       this.engine.fx.fade.value = 0;
+      this.last = performance.now();
       ui.set({ screen: 'menu', black: 0, report: null, prompt: null, crosshair: false, hint: false, skipHint: false });
     }, 400);
   }
@@ -524,19 +682,30 @@ export class Game implements GameApi {
       [S('Силбон, ситуация следующая. Внутри зафиксировано '), S('вооружённое ограбление с захватом заложников', true), S('. По предварительным данным, внутри '), S(`${crim} ${plural(crim, 'преступник', 'преступника', 'преступников')}`, true), S(' и около '), S(`${host} ${plural(host, 'гражданский', 'гражданских', 'гражданских')}`, true), S('.')],
       [S(`Здание — «${w.buildingName.toLowerCase()}», ${size}, около `), S(`${Math.round(w.area)} м²`, true), S(', '), S(`${w.roomCount} помещений`, true), S('. Здание имеет '), S(`${n} ${plural(n, 'вход', 'входа', 'входов')}`, true), S(': '), S(ids.join(', '), true), S('. Входы отмечены маркерами.')],
       [S('С тобой '), S(`${this.settings.agents} ${plural(this.settings.agents, 'боец', 'бойца', 'бойцов')}`, true), S('. Подойди к бойцу и '), S('удерживай E', true), S(' — откроется круг приказов. Сдавшихся и заложников — '), S('задерживать', true), S(' клавишей '), S('E', true), S('.')],
-      [S('Огонь по заложникам '), S('недопустим', true), S(' — это провалит операцию. Пистолет — '), S('1', true), S(', прицел — '), S('Shift', true), S('. Работаем, Силбон. Удачи.')],
+      [S('Огонь по заложникам '), S('недопустим', true), S(' — это провалит операцию. Оружие — '), S('1', true), S(', прицел — '), S('ПКМ', true), S(', бег — '), S('Shift', true), S('. У ящика у машин тебя ждёт снаряжение. Работаем, Силбон. Удачи.')],
     ];
     ui.set({ dialog: { pages, index: 0 }, letterbox: 1, prompt: null, hint: false });
     void c;
   }
   private advanceDialog() {
     const d = ui.get().dialog;
-    if (!d) return;
-    if (d.index + 1 >= d.pages.length) {
-      this.mode = 'play';
-      this.briefed = true;
-      ui.set({ dialog: null, letterbox: 0 });
-    } else ui.set({ dialog: { ...d, index: d.index + 1 } });
+    // no dialog in the store means the state machine fell out of sync: resync
+    if (!d) {
+      if (this.mode === 'dialog') this.endDialog();
+      return;
+    }
+    if (d.index + 1 >= d.pages.length) this.endDialog();
+    else ui.set({ dialog: { ...d, index: d.index + 1 } });
+  }
+
+  /** single exit point of the briefing: restores control no matter what */
+  private endDialog() {
+    this.mode = 'play';
+    this.briefed = true;
+    this.ps.eDown = false;
+    this.ps.eTarget = null;
+    this.last = performance.now();
+    ui.set({ dialog: null, letterbox: 0 });
   }
 
   // =============== interaction ===============
@@ -545,6 +714,21 @@ export class Game implements GameApi {
     let best: Interact | null = null;
     const fx = Math.sin(p.yaw);
     const fz = Math.cos(p.yaw);
+    // broken window within arm's reach: E (or Space) vaults through it
+    for (const op of this.world.openings) {
+      if (op.layer !== p.layer) continue;
+      const d = Math.hypot(op.x - p.pos.x, op.z - p.pos.z);
+      if (d > 1.9) continue;
+      const vx = op.alongX ? 0 : Math.sign(op.x - p.pos.x);
+      const vz = op.alongX ? Math.sign(op.z - p.pos.z) : 0;
+      if (d > 0.05 && (vx * fx + vz * fz) / 1 < 0.25) continue;
+      if (!best || d < best.d) best = { type: 'window', win: op.win, d };
+    }
+    // the tactical crate near the KBR cars
+    if (this.crate && !this.crate.opened) {
+      const d = Math.hypot(this.crate.pos.x - p.pos.x, this.crate.pos.z - p.pos.z);
+      if (d < 2.2 && (!best || d < best.d)) best = { type: 'crate', d };
+    }
     for (const a of this.actors) {
       if (a === p || !a.alive) continue;
       let type: Interact['type'] | null = null;
@@ -568,7 +752,37 @@ export class Game implements GameApi {
     else if (t.type === 'cuff') {
       this.ps.cuff = { target: t.actor, t: 0 };
       this.ps.wantDrawn = this.ps.wantDrawn && false;
-    }
+    } else if (t.type === 'order') this.openWheel(t.actor);
+    else if (t.type === 'window') this.vaultWindow(t.win);
+    else if (t.type === 'crate') this.openLoadout();
+  }
+
+  /**
+   * Vault through a broken window.
+   *
+   * The body is moved to the far side of the wall in one short hop: a lateral
+   * push in the facing direction plus a short arc over the sill. The camera
+   * keeps its yaw, so the player lands facing the same way he climbed in.
+   */
+  private vaultWindow(id: number) {
+    const op = this.world.openings.find((o) => o.win === id);
+    const a = this.player;
+    if (!op || a.crouch > 0.5 || !a.alive) return;
+    const p = this.ps;
+    const dirX = op.alongX ? 0 : Math.sign(op.x - a.pos.x);
+    const dirZ = op.alongX ? Math.sign(op.z - a.pos.z) : 0;
+    if (!dirX && !dirZ) return;
+    // keep the line of sight: the camera turns to face the hop
+    p.yaw = Math.atan2(-dirX, -dirZ);
+    const dist = 1.05 + EXT_T;
+    a.pos.set(op.x + dirX * dist, 0, op.z + dirZ * dist);
+    const surf = this.world.surfaceAt(a.pos.x, a.pos.z, op.layer * FLOOR_H + 0.6);
+    a.pos.y = surf.y;
+    a.vel.set(0, 0, 0);
+    a.layer = op.layer;
+    a.yOff = 0;
+    p.trauma = Math.min(1, p.trauma + 0.12);
+    this.noise(a.pos, 9, a);
   }
 
   private openWheel(agent: Actor) {
@@ -732,7 +946,260 @@ export class Game implements GameApi {
     }
   }
 
+  // =============== tactical crate & loadout ===============
+  /**
+   * The equipment crate.
+   *
+   * A hard case with a stencilled lid sits behind the KBR cars. Its contents
+   * are rolled per mission: three or four guns out of the shipment pool (SMG,
+   * carbine, shotgun, heavy pistol), each with its own recoil and punch. The
+   * case has a soft hover glow so it reads as usable from a distance.
+   */
+  private buildCrate() {
+    const w = this.world;
+    const base = w.spawn.clone();
+    const pos = new THREE.Vector3(base.x + 3.4, 0.0, base.z - 1.2);
+    const g = new THREE.Group();
+    g.position.copy(pos);
+    const shell = new THREE.MeshStandardMaterial({ color: 0x2c3226, roughness: 0.72, metalness: 0.12, emissive: new THREE.Color(0x1a2a12), emissiveIntensity: 0.25 });
+    const trim = new THREE.MeshStandardMaterial({ color: 0x1a1d18, roughness: 0.55, metalness: 0.4 });
+    const body = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.42, 0.72), shell);
+    body.position.y = 0.21;
+    body.castShadow = true;
+    body.receiveShadow = true;
+    g.add(body);
+    const lid = new THREE.Mesh(new THREE.BoxGeometry(1.54, 0.12, 0.76), trim);
+    lid.position.y = 0.47;
+    lid.castShadow = true;
+    g.add(lid);
+    for (const sx of [-0.66, 0.66]) {
+      const corner = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.5, 0.78), trim);
+      corner.position.set(sx, 0.24, 0);
+      g.add(corner);
+    }
+    // stencil plate (a bright rectangle reads as a label at gameplay distance)
+    const plate = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 0.2), new THREE.MeshBasicMaterial({ color: new THREE.Color(0xd7b455).multiplyScalar(0.4) }));
+    plate.position.set(0, 0.22, 0.37);
+    g.add(plate);
+    const glow = new THREE.PointLight(0xffd27a, 0.0, 3.2, 2);
+    glow.position.set(0, 0.62, 0);
+    g.add(glow);
+    this.engine.scene.add(g);
+    /*
+     * Shipment roll: the pool is shuffled and the first three or four guns are
+     * taken. The player always has his Glock, so the crate never leaves him
+     * unarmed - it only offers a stronger primary.
+     */
+    const pool: WeaponKind[] = ['smg', 'carbine', 'shotgun', 'heavy'];
+    const guns = this.rng.shuffle(pool).slice(0, this.rng.int(3, 4));
+    this.crate = { group: g, pos, opened: false, guns };
+    (g as unknown as { glow: THREE.PointLight }).glow = glow;
+  }
+
+  /** hover feedback for the crate, called from updateHud */
+  private tintCrate(hover: boolean) {
+    const c = this.crate;
+    if (!c) return;
+    const glow = (c.group as unknown as { glow?: THREE.PointLight }).glow;
+    if (glow) glow.intensity = hover ? 1.6 + Math.sin(this.time * 5) * 0.4 : 0.35;
+    const body = c.group.children[0] as THREE.Mesh;
+    const m = body.material as THREE.MeshStandardMaterial;
+    m.emissiveIntensity = hover ? 0.85 : 0.25;
+  }
+
+  /** calm equipment window, styled like the pause menu */
+  private openLoadout() {
+    const c = this.crate;
+    if (!c || c.opened) return;
+    const p = this.ps;
+    p.loadout = true;
+    p.loadoutSel = 0;
+    p.wantDrawn = false;
+    this.rmb = false;
+    this.lmb = false;
+    if (document.pointerLockElement) document.exitPointerLock();
+    /*
+     * The equipment window is calm: the commander does not fight while it is
+     * open, but the world keeps running. Only the window's own flag gates his
+     * input, so a pointer-lock hiccup can never strand the player in a frozen
+     * "dialog-like" state - the old class of hang this patch is about.
+     */
+    ui.set({
+      loadout: {
+        guns: c.guns.map((k) => {
+          const def = this.gunStats(k);
+          return { kind: k, title: def.title, power: def.power, rate: def.rate, control: def.control, ammo: def.ammo, note: def.note };
+        }),
+        sel: 0,
+        current: 'Glock-17',
+      },
+      prompt: null,
+    });
+  }
+
+  /** presentation numbers for a weapon kind (UI bars only) */
+  private gunStats(k: WeaponKind) {
+    switch (k) {
+      case 'smg':
+        return { title: 'ПП «Вихрь»', power: 0.55, rate: 0.95, control: 0.7, ammo: 32, note: 'Высокий темп, слабый патрон. Хорош в коридорах.' };
+      case 'carbine':
+        return { title: 'Карабин 5.56', power: 0.9, rate: 0.72, control: 0.62, ammo: 20, note: 'Точный и пробивной, ощутимая отдача.' };
+      case 'shotgun':
+        return { title: 'Дробовик 12к', power: 1, rate: 0.3, control: 0.45, ammo: 6, note: 'В упор смертелен, дальше — нет. Громкий.' };
+      case 'heavy':
+        return { title: 'Тяжёлый пистолет .45', power: 0.8, rate: 0.5, control: 0.5, ammo: 12, note: 'Дуэльный пистолет: два попадания кладут человека.' };
+      default:
+        return { title: 'Glock-17', power: 0.45, rate: 0.65, control: 0.85, ammo: 17, note: 'Служебный, всегда с собой.' };
+    }
+  }
+
+  private cycleLoadout(d: number) {
+    const c = this.crate;
+    const ld = ui.get().loadout;
+    if (!c || !ld) return;
+    const sel = (ld.sel + d + ld.guns.length) % ld.guns.length;
+    this.ps.loadoutSel = sel;
+    ui.set({ loadout: { ...ld, sel } });
+  }
+
+  private closeLoadout() {
+    this.ps.loadout = false;
+    this.ps.loadoutSel = 0;
+    // the window released the pointer lock; without it the game would sit
+    // with a visible cursor and no mouse look after the equipment screen
+    this.last = performance.now();
+    ui.set({ loadout: null, prompt: null, crosshair: false });
+    if (!this.paused && ui.get().screen === 'game' && !document.pointerLockElement) this.requestLock();
+  }
+
+  private pickLoadout() {
+    const c = this.crate;
+    const ld = ui.get().loadout;
+    if (!c || !ld) return;
+    const kind = c.guns[Math.max(0, Math.min(c.guns.length - 1, ld.sel))];
+    this.equipPrimary(kind);
+    c.opened = true;
+    // the crate visibly opens: the lid tips back and the glow dies
+    const lid = c.group.children[1];
+    lid.rotation.x = -0.85;
+    lid.position.z = -0.3;
+    lid.position.y = 0.58;
+    this.closeLoadout();
+    this.say('Силбон', `Взял ${this.gunStats(kind).title}.`);
+    ui.set({ prompt: null, loadout: null });
+  }
+
+  /**
+   * Swap the primary. The old model is unhooked from the scene and the new
+   * instance takes over the hands, the ammo and the reload state.
+   */
+  private equipPrimary(kind: WeaponKind) {
+    const p = this.ps;
+    const old = this.pw;
+    const next = new WeaponInstance(kind);
+    next.model.group.visible = old.model.group.visible;
+    this.engine.scene.add(next.model.group);
+    old.model.group.removeFromParent();
+    this.pw = next;
+    this.player.weapon = next;
+    p.reloadT = -1;
+    p.magDropped = false;
+    p.drawn = 0;
+    p.wantDrawn = true;
+    // the crate swap is calm but the hands need a beat to come up again
+    p.kickP = 0;
+  }
+
+  /**
+   * Nearest window the player could touch right now.
+   * `broken` selects shattered apertures (vault) or intact panes (melee).
+   */
+  private windowAtHand(broken: boolean): number | null {
+    const a = this.player;
+    const p = this.ps;
+    const fx = Math.sin(p.yaw);
+    const fz = Math.cos(p.yaw);
+    let best: number | null = null;
+    let bd = 2.0;
+    if (broken) {
+      for (const op of this.world.openings) {
+        if (op.layer !== a.layer) continue;
+        const d = Math.hypot(op.x - a.pos.x, op.z - a.pos.z);
+        if (d > bd || d < 0.2) continue;
+        // must be roughly in front of the commander
+        const vx = (op.x - a.pos.x) / d;
+        const vz = (op.z - a.pos.z) / d;
+        if (vx * fx + vz * fz < 0.35) continue;
+        best = op.win;
+        bd = d;
+      }
+      return best;
+    }
+    for (const w of this.world.windows) {
+      if (w.broken || w.layer !== a.layer) continue;
+      const d = Math.hypot(w.x - a.pos.x, w.z - a.pos.z);
+      if (d > bd || d < 0.2) continue;
+      const vx = (w.x - a.pos.x) / d;
+      const vz = (w.z - a.pos.z) / d;
+      if (vx * fx + vz * fz < 0.35) continue;
+      // window band must overlap the chest of the player
+      const chest = a.groundY + 1.3;
+      if (chest < w.y - w.h / 2 - 0.4 || chest > w.y + w.h / 2 + 0.4) continue;
+      best = w.id;
+      bd = d;
+    }
+    return best;
+  }
+
+  /** melee swing that shatters a whole pane */
+  private breakGlassByHand(id: number) {
+    const win = this.world.windows[id];
+    if (!win || win.broken) return;
+    const a = this.player;
+    const at = new THREE.Vector3(win.x, win.y, win.z);
+    const n = new THREE.Vector3(a.pos.x - win.x, 0.15, a.pos.z - win.z).normalize();
+    this.shatterWindow(id, at, n, 'melee', a);
+    this.ps.kickP += 0.05;
+    this.ps.trauma = Math.min(1, this.ps.trauma + 0.18);
+  }
+
+  /**
+   * Shatter a pane: world bookkeeping + the audiovisual burst and the alarm the
+   * noise raises. Melee, shoulder checks and bullets all funnel through here.
+   */
+  shatterWindow(id: number, at: THREE.Vector3, normal: THREE.Vector3, cause: 'bullet' | 'melee', who: Actor | null) {
+    const win = this.world.breakWindow(id);
+    if (!win) return;
+    /*
+     * Shards: a fan of glass debris and a short glittering spray. The effects
+     * pool is instanced, so a window costs a couple of dozens of particles and
+     * nothing else.
+     */
+    const inward = normal.clone().multiplyScalar(-1);
+    this.fx.dust(at, inward, 10);
+    this.fx.sparks(at, inward, 14);
+    // debris cone: shards fly mostly along the impact direction, falling down
+    for (let i = 0; i < 10; i++) {
+      const p = at.clone().addScaledVector(inward, 0.1 + Math.random() * 0.5);
+      p.x += (Math.random() - 0.5) * win.w * 0.8;
+      p.y += (Math.random() - 0.5) * win.h * 0.6;
+      p.y = Math.max(p.y, win.y - win.h / 2 + 0.05);
+      this.fx.casing(p, inward, V(0, 1, 0));
+    }
+    // the crack carries: half the noise radius of a gunshot
+    const loud = cause === 'bullet' ? 38 : 26;
+    this.noise(_c.set(win.x, win.y, win.z), loud, who);
+    this.stats.glass++;
+  }
+
   // =============== player ===============
+  /**
+   * Keyboard layout that matches the brief:
+   *  - RMB hold  = aim (replaces the old Shift aim)
+   *  - Shift     = tactical run: a measured jog with camera sway, stamina
+   *                drain, no shooting while running and a hard block on a
+   *                wounded leg
+   */
   private updatePlayer(dt: number, dtReal: number) {
     const p = this.ps;
     const a = this.player;
@@ -741,15 +1208,21 @@ export class Game implements GameApi {
     const alive = a.alive;
     const k = this.keys;
     const vit = clamp(a.vitality / 100, 0, 1);
-    const inputOK = play && alive && !p.cuff;
+    const inputOK = play && alive && !p.cuff && !p.down;
 
     if (!alive || this.mode === 'dead') {
       this.mdx = this.mdy = 0;
       return;
     }
+    if (p.down) {
+      // crawling is possible, walking is not: the body drags itself slowly
+      this.sprintAllowed = false;
+    }
     // look
-    if (inputOK && !p.wheelOpen) {
-      const sens = 0.0022 * this.settings.sensitivity * (p.aim > 0.5 ? 0.75 : 1);
+    if (play && alive && !p.cuff && !p.wheelOpen) {
+      const aimSens = p.aim > 0.5 ? 0.72 : 1;
+      const runSens = p.sprint > 0.4 ? 1.08 : 1;
+      const sens = 0.0022 * this.settings.sensitivity * aimSens * runSens;
       p.yaw -= this.mdx * sens;
       p.pitch = clamp(p.pitch - this.mdy * sens, -1.45, 1.4);
     }
@@ -774,7 +1247,7 @@ export class Game implements GameApi {
       }
     }
     // interact
-    this.interact = play && !p.cuff ? this.computeInteract() : null;
+    this.interact = play && !p.cuff && !p.down ? this.computeInteract() : null;
     if (p.eDown) {
       p.eT += dtReal;
       if (p.eT >= 0.4 && !p.wheelOpen && p.eTarget && p.eTarget.type === 'order') this.openWheel(p.eTarget.actor);
@@ -792,49 +1265,83 @@ export class Game implements GameApi {
       if (k.has('KeyA')) wish.x -= rx, (wish.z -= rz);
     }
     const crouchKey = k.has('KeyC') || k.has('ControlLeft') || k.has('ControlRight');
-    a.crouchGoal = p.down ? 0 : crouchKey && inputOK ? 1 : 0;
+    a.crouchGoal = crouchKey && inputOK ? 1 : 0;
     a.crouch = damp(a.crouch, a.crouchGoal, 9, dt);
-    let speed = p.down ? 0.55 : lerp(2.4, 1.2, a.crouch);
+
+    /*
+     * Tactical run. Shift only produces a jog: 1.55x the walk, capped by
+     * stamina, disabled while aiming, reloading, crouched, downed or with a
+     * wounded leg. Stamina regenerates whenever the commander is not running.
+     */
+    const runHeld = (k.has('ShiftLeft') || k.has('ShiftRight')) && inputOK && !p.wheelOpen;
+    const legOK = p.legHurt === 0;
+    const canRun = runHeld && wish.lengthSq() > 0 && p.aim < 0.4 && p.reloadT < 0 && a.crouch < 0.5 && legOK && p.stamina > 0.08;
+    this.sprintAllowed = canRun;
+    if (canRun) {
+      p.stamina = Math.max(0, p.stamina - dt * 0.115);
+      p.sprint = damp(p.sprint, 1, 7, dt);
+    } else {
+      p.stamina = Math.min(1, p.stamina + dt * (runHeld ? 0.05 : 0.16));
+      p.sprint = damp(p.sprint, 0, 9, dt);
+      if (p.stamina <= 0.02) p.runLock = 1.2;
+      if (p.runLock > 0) {
+        p.runLock -= dt;
+        p.stamina = Math.max(0, p.stamina);
+      }
+    }
+
+    let speed = lerp(2.4, 1.2, a.crouch);
+    speed *= 1 + p.sprint * 0.55;
     speed *= 1 - 0.35 * p.aim;
     speed *= 0.5 + 0.5 * vit;
+    speed *= 1 - p.limp * 0.3;
+    if (p.down) speed = 0.7;
     if (wish.lengthSq() > 0) wish.normalize().multiplyScalar(speed);
     this.moveActor(a, wish, dt);
     a.yaw = a.yawGoal = p.yaw + Math.PI;
-    // footsteps -> noise
+    // footsteps -> noise (a jog is louder)
     const sp = Math.hypot(a.vel.x, a.vel.z);
     if (sp > 0.8) {
       p.stepT -= dt;
       if (p.stepT <= 0) {
-        p.stepT = 0.55;
-        this.noise(a.pos, a.crouch > 0.5 || p.down ? 3.5 : 8, a);
+        p.stepT = p.sprint > 0.4 ? 0.38 : 0.55;
+        this.noise(a.pos, a.crouch > 0.5 ? 3.5 : p.sprint > 0.5 ? 13 : 8, a);
       }
     }
     // weapon state
     if (this.mode !== 'play') p.wantDrawn = false;
     p.drawn = clamp(p.drawn + (p.wantDrawn && !p.cuff ? 1 : -1) * dt * 3.2, 0, 1);
-    const wantShoot = (this.lmb || this.fireBuf > 0) && inputOK && !p.wheelOpen;
-    let aimT = (k.has('ShiftLeft') || k.has('ShiftRight')) && p.drawn > 0.8 && inputOK && p.reloadT < 0 ? 1 : 0;
+    const wantShoot = (this.lmb || this.fireBuf > 0) && play && alive && !p.cuff && !p.wheelOpen && !p.down;
+    /*
+     * Aim is the right mouse button. There is no "aim key" fallback: the brief
+     * puts the aim on RMB and the sprint on Shift. Shooting is impossible while
+     * sprinting, so the two mechanics never fight over the same input.
+     */
+    let aimT = this.rmb && p.drawn > 0.8 && play && !p.cuff && p.reloadT < 0 && p.sprint < 0.3 ? 1 : 0;
     if (wantShoot && p.drawn > 0.5) aimT = Math.max(aimT, 0.65);
     p.aim = damp(p.aim, aimT, 13, dt);
     // aim direction w/ sway
     const lack = 1 - vit;
-    const sway = 0.0012 + (1 - p.aim) * 0.0028 + (a.armHit ? 0.011 : 0) + lack * 0.003 + sp * 0.0016 + p.suppress * 0.002;
+    const sway = 0.0012 + (1 - p.aim) * 0.0028 + (a.armHit ? 0.011 : 0) + lack * 0.003 + sp * 0.0016 + p.suppress * 0.002 + p.sprint * 0.0026;
     const t = this.time;
     const sx = (Math.sin(t * 1.1) + 0.5 * Math.sin(t * 2.3 + 1)) * sway;
     const sy = (Math.sin(t * 1.3 + 2) + 0.5 * Math.sin(t * 2.9)) * sway;
-    const e = new THREE.Euler(p.pitch + p.kickP + sy, p.yaw + p.kickY + sx, 0, 'YXZ');
+    const e = new THREE.Euler(p.pitch + p.kickP + sy, p.yaw + p.kickY + sx, p.sprint * Math.sin(t * 7.5) * 0.012, 'YXZ');
     this.playerAimDir.set(0, 0, -1).applyEuler(e);
     // fire
-    if (wantShoot && p.drawn > 0.92 && p.aim > 0.5 && p.reloadT < 0 && pw.cd <= 0 && pw.ammo > 0) {
+    if (wantShoot && p.drawn > 0.92 && p.aim > 0.5 && p.reloadT < 0 && pw.cd <= 0 && pw.ammo > 0 && !this.sprintAllowed) {
       const moving = sp > 0.5 ? 1.4 : 1;
       let spread = lerp(3.2, 0.22, smooth((p.aim - 0.5) / 0.5)) * moving;
-      if (a.armHit) spread += 3.5;
+      spread += pw.recoilAcc * 1.6;
+      if (a.armHit) spread += 3.5 * Math.min(1, a.armHit * 0.5);
       if (p.concuss > 0) spread += 3;
-      if (p.down) spread += 1.2;
+      if (p.down) spread += 1.6;
+      if (p.legHurt > 0) spread += 0.6;
       this.fireBuf = 0;
       this.fire(a, null, spread);
       if (this.pw.ammo === 0) p.reloadT = 0;
     }
+    pw.recoilAcc = Math.max(0, pw.recoilAcc - dt * 1.6);
     if (p.reloadT >= 0) {
       p.reloadT += dt / RELOAD_T;
       if (!p.magDropped && p.reloadT > 0.24) {
@@ -847,7 +1354,7 @@ export class Game implements GameApi {
         p.magDropped = false;
       }
     }
-    // manual-less: reload also if empty and idle
+    // reload also if empty and idle
     if (pw.ammo === 0 && p.reloadT < 0 && p.drawn > 0.9) p.reloadT = 0;
     p.kickP *= Math.exp(-dt * 9);
     p.kickY *= Math.exp(-dt * 9);
@@ -881,12 +1388,29 @@ export class Game implements GameApi {
     it.tremble = a.armHit ? 1 : p.concuss > 0 ? 0.4 : 0;
     it.hunch = lack > 0.45 ? (lack - 0.45) * 0.6 : 0;
     it.fpv = true;
+    it.limp = p.limp;
+    if (a.legHit > 0) it.limp = Math.max(it.limp, 0.5);
     if (p.cuff) {
       const tg = p.cuff.target;
       it.cuffTarget = _a.set(tg.pos.x, tg.ragdoll ? tg.pos.y + 0.2 : 0.85, tg.pos.z).clone();
     }
     // bleeding
     this.tickBleed(a, dt);
+  }
+
+  /**
+   * A destroyed ballistic plate drops out of the carrier. Purely cosmetic, but
+   * it is the readable signal that the wearer's torso is now soft armour.
+   */
+  private dropPlate(a: Actor) {
+    if (a.plate < 0) return;
+    a.plate = -1;
+    const m = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.32, 0.035), new THREE.MeshStandardMaterial({ color: 0x1b1e20, roughness: 0.6, metalness: 0.35 }));
+    m.castShadow = true;
+    a.rig.spine.getWorldPosition(_a);
+    _a.y += 0.25;
+    this.engine.scene.add(m);
+    this.phys.addProp(m, V(0.13, 0.16, 0.02), _a.clone(), new THREE.Quaternion(), V((Math.random() - 0.5) * 0.5, -0.4, (Math.random() - 0.5) * 0.5), V(Math.random() * 2, Math.random() * 2, Math.random() * 2));
   }
 
   private dropMag(w: WeaponInstance) {
@@ -1148,9 +1672,44 @@ export class Game implements GameApi {
     }
   }
 
+  /*
+   * Speech channel.
+   *
+   * Every NPC line goes through a bounded, de-duplicated queue. The previous
+   * implementation wrote the subtitle straight into the store from wherever
+   * the AI happened to be, so a burst of shouts (a kill witness pass, six
+   * criminals shouting at once) rescheduled React a dozen times inside one
+   * animation frame. The queue renders at most one line at a time, drops the
+   * oldest line when it overflows and never blocks: a phrase can therefore
+   * never stall the loop, no matter how many actors speak at once.
+   */
+  private sayQueue: { who: string; text: string }[] = [];
+  private sayHold = 0;
+  private sayDedup = new Map<string, number>();
+
   say(who: string, text: string) {
-    ui.set({ subtitle: `${who}: «${text}»` });
-    this.subT = 2.8;
+    if (!text) return;
+    // the same line from the same speaker within 1.5 s is a repeat, not news
+    const key = `${who}|${text}`;
+    const now = this.time;
+    const last = this.sayDedup.get(key);
+    if (last !== undefined && now - last < 1.5) return;
+    if (this.sayDedup.size > 120) this.sayDedup.clear();
+    this.sayDedup.set(key, now);
+    if (this.sayQueue.length >= 6) this.sayQueue.shift();
+    this.sayQueue.push({ who, text });
+    if (this.sayHold <= 0) this.flushSay();
+  }
+
+  /** pop the next queued line into the subtitle slot */
+  private flushSay() {
+    const next = this.sayQueue.shift();
+    if (!next) return;
+    const line = `${next.who}: «${next.text}»`;
+    // keep the subtitle short enough that the HUD never reflows wildly
+    ui.set({ subtitle: line.length > 150 ? `${line.slice(0, 147)}…` : line });
+    this.sayHold = 1.9 + Math.min(1.8, next.text.length * 0.012);
+    this.subT = this.sayHold;
   }
 
   fire(shooter: Actor, target: THREE.Vector3 | null, spreadDeg: number): boolean {
@@ -1176,33 +1735,47 @@ export class Game implements GameApi {
       origin.copy(muzzle);
       dir.subVectors(target!, muzzle).normalize();
     }
-    // spread
-    const sp = (spreadDeg * Math.PI) / 180;
-    if (sp > 0) {
-      const ang = sp * Math.sqrt(Math.random());
-      const rot = Math.random() * Math.PI * 2;
-      const side = V().crossVectors(dir, V(0, 1, 0));
-      if (side.lengthSq() < 1e-6) side.set(1, 0, 0);
-      side.normalize();
-      const up = V().crossVectors(side, dir).normalize();
-      dir.addScaledVector(side, Math.sin(ang) * Math.cos(rot)).addScaledVector(up, Math.sin(ang) * Math.sin(rot)).normalize();
+    /*
+     * Weapon character. Every gun adds its own spread on top of the tactical
+     * spread the shooter decided on, fires one or several projectiles and
+     * carries its own punch. A shotgun sends a cone of pellets, the carbine is
+     * tight and hits harder, the heavy pistol kicks.
+     */
+    const base = spreadDeg + (w.def.spread ?? 0);
+    const pellets = Math.max(1, w.def.pellets ?? 1);
+    const side = V().crossVectors(dir, V(0, 1, 0));
+    if (side.lengthSq() < 1e-6) side.set(1, 0, 0);
+    side.normalize();
+    const up = V().crossVectors(side, dir).normalize();
+    for (let k = 0; k < pellets; k++) {
+      const dd = dir.clone();
+      const sp = (Math.max(0, base) * Math.PI) / 180;
+      if (sp > 0) {
+        const ang = sp * Math.sqrt(Math.random());
+        const rot = Math.random() * Math.PI * 2;
+        dd.addScaledVector(side, Math.sin(ang) * Math.cos(rot)).addScaledVector(up, Math.sin(ang) * Math.sin(rot)).normalize();
+      }
+      this.castBullet(shooter, origin, dd, muzzle, w.def.power ?? 1);
     }
-    this.castBullet(shooter, origin, dir, muzzle);
     this.fx.flash(muzzle, 50);
     const right = V(-1, 0, 0).transformDirection(g.matrixWorld);
     this.fx.casing(w.model.slide ? w.model.slide.getWorldPosition(V()).addScaledVector(V(0, 0.03, 0.05).transformDirection(g.matrixWorld), 0.5) : muzzle, right, V(0, 1, 0));
-    this.noise(_c.set(shooter.pos.x, shooter.groundY + 1.2, shooter.pos.z), 45, shooter);
+    // a shotgun booms across the whole building, a pistol only down the hall
+    const loud = w.def.id === 'shotgun' || w.def.id === 'sawed' ? 62 : w.def.id === 'heavy' ? 52 : w.def.id === 'carbine' ? 50 : 45;
+    this.noise(_c.set(shooter.pos.x, shooter.groundY + 1.2, shooter.pos.z), loud, shooter);
     if (isP) {
       const p = this.ps;
-      p.kickP += 0.016 + Math.random() * 0.007;
-      p.kickY += (Math.random() - 0.5) * 0.007;
-      p.trauma = Math.min(1, p.trauma + 0.08);
-      this.stats.shots++;
+      const kick = (w.def.id === 'shotgun' ? 0.05 : w.def.id === 'heavy' ? 0.028 : w.def.id === 'carbine' ? 0.02 : 0.017) + Math.random() * 0.007;
+      p.kickP += kick;
+      p.kickY += (Math.random() - 0.5) * kick * 0.5;
+      p.trauma = Math.min(1, p.trauma + kick);
+      this.stats.shots += pellets;
+      w.recoilAcc = Math.min(1.6, (w.recoilAcc ?? 0) + (w.def.id === 'shotgun' ? 0.5 : 0.18));
     }
     return true;
   }
 
-  private castBullet(shooter: Actor, o: THREE.Vector3, d: THREE.Vector3, muzzle: THREE.Vector3) {
+  private castBullet(shooter: Actor, o: THREE.Vector3, d: THREE.Vector3, muzzle: THREE.Vector3, power = 1) {
     let bestT = 120;
     let hitBox = null as null | (typeof this.world.colliders)[number];
     let hitActor: Actor | null = null;
@@ -1217,17 +1790,20 @@ export class Game implements GameApi {
       }
     }
     /*
-     * Bullet glass. Panes are deliberately absent from the collider list so
-     * sight lines and nav stay open through them, but a round still has to
-     * stop: the nearest pane along the ray wins if it is closer than the solid
-     * hit behind it.
+     * Destructible glass. Panes share the ballistic volume list with the world
+     * but live in `glazing`; a round that reaches one shatters the whole pane
+     * (one bullet opens the window) and the pane disappears from the list, so
+     * the following rounds pass through the new opening. The bullet itself is
+     * caught by the pane only while the pane is still alive.
      */
+    let hitPane: number | null = null;
     for (const b of this.world.glazing) {
       const t = rayBox(o.x, o.y, o.z, d.x, d.y, d.z, b, bestT);
       if (t < bestT) {
         bestT = t;
         hitBox = null;
         hitGlass = V().copy(o).addScaledVector(d, t);
+        hitPane = b.paneId ?? null;
       }
     }
     for (const a of this.actors) {
@@ -1269,13 +1845,19 @@ export class Game implements GameApi {
     }
     const pt = V().copy(o).addScaledVector(d, bestT);
     if (hitGlass) {
-      // spall: a puff of glass dust and a short tracer stop, plus a loud crack
-      this.fx.dust(hitGlass, d.clone().negate(), 6);
-      this.fx.sparks(hitGlass, d.clone().negate(), 4);
+      const n = d.clone().negate();
+      /*
+       * A pane that is still whole does not merely spall: the impact shatters
+       * it entirely, throws a cone of shards into the room and turns the
+       * window into a vaultable, navigable opening. One bullet, one window.
+       */
+      this.fx.dust(hitGlass, n, 8);
+      this.fx.sparks(hitGlass, n, hitPane !== null ? 3 : 4);
+      if (hitPane !== null) this.shatterWindow(hitPane, hitGlass, n, 'bullet', shooter);
       if (shooter && shooter !== this.player) this.noise(hitGlass, 12, shooter);
     } else if (hitActor && hitReg) {
       if (shooter === this.player && hitActor.faction === 'crim') this.stats.hits++;
-      this.damageActor(hitActor, hitReg, pt, d, shooter);
+      this.damageActor(hitActor, hitReg, pt, d, shooter, power);
     } else if (hitBox) {
       const b = hitBox;
       const n = V(0, 1, 0);
@@ -1298,10 +1880,20 @@ export class Game implements GameApi {
   }
 
   // =============== damage ===============
-  private damageActor(v: Actor, reg: HitRegion, point: THREE.Vector3, dir: THREE.Vector3, shooter: Actor | null) {
+  /**
+   * Anatomical wound model.
+   *
+   * Survival balance: the old code removed ~50 vitality per torso hit, so two
+   * stray rounds killed the commander through his plate. Now the plate absorbs
+   * the kinetic energy (it loses durability instead), organs only take the
+   * remainder and light hits never escalate straight into a downed state.
+   * Every region keeps its own escalation counter so the third grazing wound
+   * in the same limb still ends the fight.
+   */
+  private damageActor(v: Actor, reg: HitRegion, point: THREE.Vector3, dir: THREE.Vector3, shooter: Actor | null, power = 1) {
     const isP = v === this.player;
     const region = reg.region;
-    this.fx.blood(point, dir, region === 'head' ? 16 : 9);
+    this.fx.blood(point, dir, region === 'head' ? 16 : Math.round(9 * power));
     if (!v.alive) {
       v.ragdoll?.impulse(reg.part, dir.clone().multiplyScalar(14), point);
       return;
@@ -1310,7 +1902,6 @@ export class Game implements GameApi {
     if (byKbr && v.surrendered && !v.cuffed) this.stats.excess++;
     if (byKbr && v.faction === 'hostage') this.stats.friendly++;
     let kill = false;
-    // GoreBox-style hit reaction: physical jolt, scream, pain shock, then rage
     v.hitT = this.time;
     v.flinchT = 0.35;
     if (!isP) {
@@ -1319,7 +1910,6 @@ export class Game implements GameApi {
       v.screamT = 1.1;
       if (v.ragdoll) v.ragdoll.impulse(reg.part, dir.clone().multiplyScalar(region === 'head' ? 18 : 9), point);
       if (v.faction === 'crim' && !v.surrendered) {
-        // being shot at from an unseen direction: turn and fight instead of freezing
         if (wasNeutral && shooter) {
           v.target = shooter;
           v.lastSeenT = this.time;
@@ -1330,66 +1920,129 @@ export class Game implements GameApi {
         if (shooter) this.noise(point, 26, shooter);
       }
     }
+    /** heavy single wound that puts the target on the floor this instant */
+    const knockDown = (force: number) => {
+      if (isP) {
+        if (!this.ps.down) this.ps.down = true;
+      } else if (!v.downed) {
+        v.downed = true;
+        this.dropWeapon(v);
+        this.startRagdoll(v, dir, reg.part, point, force);
+      }
+    };
     switch (region) {
       case 'head': {
-        if (Math.random() < (isP ? 0.8 : 0.93)) kill = true;
+        const lethal = isP ? 0.62 : 0.9;
+        if (Math.random() < lethal * (0.85 + 0.15 * Math.min(1.6, power))) kill = true;
         else {
-          v.vitality -= 55;
-          v.morale = 0;
-          if (isP) this.ps.concuss = 10;
+          v.vitality -= 34 * power;
+          v.morale = Math.max(0, v.morale - 60);
+          if (isP) {
+            this.ps.concuss = Math.max(this.ps.concuss, 9);
+            this.ps.kickP += (Math.random() - 0.5) * 0.2;
+          }
         }
         break;
       }
-      case 'torso':
-        v.vitality -= 46 + Math.random() * 14;
-        v.bleed += 1.0;
-        v.torsoHit++;
-        v.morale -= v.archetype === 'fighter' ? 32 : 42;
+      case 'torso': {
+        /*
+         * Body armour. The plate eats a large share of the round's energy while
+         * it lasts, the wearer suffers a concussion and a heavy breath-hold but
+         * keeps fighting; a broken plate lets the full power through. Pellets
+         * chip the plate fast, rifle rounds wear it faster than pistol bullets.
+         */
+        const plate = v.plate ?? 100;
+        if (plate > 0) {
+          const wear = (18 + Math.random() * 10) * power;
+          v.plate = Math.max(0, plate - wear);
+          const through = plate < 35 ? 0.55 : 0.18;
+          v.vitality -= (18 + Math.random() * 10) * power * through;
+          v.bleed += 0.22 * power * through;
+          v.shock = Math.min(1.8, v.shock + 0.45);
+          v.torsoHit++;
+          if (isP) this.ps.plate = v.plate;
+          v.morale -= v.archetype === 'fighter' ? 14 : 22;
+          if (isP) {
+            this.ps.concuss = Math.max(this.ps.concuss, plate < 35 ? 6 : 3.2);
+            this.ps.trauma = Math.min(1, this.ps.trauma + 0.35);
+            this.ps.kickP += (Math.random() - 0.5) * 0.035;
+          }
+          if (v.plate <= 0 && !isP) {
+            v.morale -= 10;
+            // the plate falls out of the carrier with a dull metal clang
+            this.dropPlate(v);
+          }
+        } else {
+          if (isP) this.ps.plate = 0;
+          const vital = (44 + Math.random() * 14) * power;
+          v.vitality -= vital;
+          v.bleed += 1.1 * power;
+          v.torsoHit++;
+          v.morale -= v.archetype === 'fighter' ? 32 : 42;
+          // a punctured lung drops the body, it does not stand and trade
+          if (vital > 46 || v.torsoHit >= 2) knockDown(isP ? 0 : 26);
+          if (isP) this.ps.concuss = Math.max(this.ps.concuss, 5.5);
+        }
         break;
+      }
       case 'armL':
-      case 'armR':
-        v.vitality -= 22;
-        v.bleed += 0.4;
+      case 'armR': {
+        // glancing hits bleed and shake the aim; the third one disables the arm
+        const glancing = Math.random() < 0.4 && v.armHit < 2;
+        const dmg = (glancing ? 9 : 19) * power;
+        v.vitality -= dmg;
+        v.bleed += glancing ? 0.22 : 0.45;
         v.armHit++;
-        v.morale -= 30;
-        if (!isP && v.weapon && Math.random() < 0.55) this.dropWeapon(v);
-        else if (!isP && v.weapon) v.shock = Math.min(1.8, v.shock + 0.4);
+        v.morale -= glancing ? 12 : 26;
+        if (!isP && v.weapon && (v.armHit >= 3 || Math.random() < (glancing ? 0.15 : 0.55))) this.dropWeapon(v);
+        else if (!isP && v.weapon) v.shock = Math.min(1.8, v.shock + (glancing ? 0.2 : 0.45));
+        if (isP) {
+          this.ps.trauma = Math.min(1, this.ps.trauma + (glancing ? 0.18 : 0.4));
+          this.ps.concuss = this.ps.concuss;
+        }
         break;
-      default:
-        v.vitality -= 26;
-        v.bleed += 0.5;
+      }
+      default: {
+        /*
+         * Legs. A graze makes the wearer limp (speed -25%, no sprint), a solid
+         * hit breaks the leg and puts the body on the floor where it can still
+         * return fire from a sitting position or crawl.
+         */
+        const glancing = Math.random() < 0.35 && v.legHit < 2;
+        const dmg = (glancing ? 11 : 25) * power;
+        v.vitality -= dmg;
+        v.bleed += glancing ? 0.3 : 0.55;
         v.legHit++;
         v.limpSide = region === 'legL' ? 0 : 1;
-        v.morale -= 45;
+        v.morale -= glancing ? 18 : 42;
         if (isP) {
-          this.ps.down = true;
-          this.ps.wantDrawn = this.ps.wantDrawn;
-        } else if (v.faction !== 'coord' || true) {
-          if (Math.random() < 0.6 || v.legHit >= 2) {
-            v.downed = true;
-            this.dropWeapon(v);
-            this.startRagdoll(v, dir, reg.part, point, 22);
-          } else v.limp = 1;
+          const p = this.ps;
+          p.trauma = Math.min(1, p.trauma + (glancing ? 0.22 : 0.85));
+          p.legHurt = Math.min(2, p.legHurt + (glancing ? 1 : 2));
+          // a broken leg forces the commander down; a graze only limps
+          if (!glancing || p.legHurt >= 2) p.down = true;
+          p.limp = Math.max(p.limp, glancing ? 0.45 : 1);
+        } else {
+          if (!glancing || v.legHit >= 2) knockDown(22);
+          else v.limp = 1;
         }
+      }
     }
     if (isP) {
       const p = this.ps;
       p.hitFlash = 1;
-      p.trauma = Math.min(1, p.trauma + (region === 'head' ? 1 : 0.7));
-      p.kickP += (Math.random() - 0.3) * 0.07;
-      p.kickY += (Math.random() - 0.5) * 0.09;
+      p.trauma = Math.min(1, p.trauma + (region === 'head' ? 1 : 0.45));
+      p.kickY += (Math.random() - 0.5) * 0.06;
       p.cuff = null;
       if (region === 'head' && !kill) p.trauma = 1;
     }
     if (v.vitality <= 0) kill = true;
     if (kill) this.killActor(v, dir, reg, point, shooter);
     else if (v.faction === 'crim') {
-      // hard surrender gates: real wounds, lost backup or an empty magazine
       const desperate = v.torsoHit > 0 || v.armHit > 0 || v.legHit > 0 || (v.weapon ? v.weapon.ammo <= 0 : false);
       if (v.morale < 22 && desperate) this.surrender(v);
       else if (v.morale < 6) this.surrender(v);
       else if (!isP && !v.downed && v.morale < 46 && v.archetype !== 'fighter' && v.state === 'fight' && Math.random() < 0.25) {
-        // break and find cover instead of dying in place
         const cov = this.ai.findCover(v, point);
         if (cov) {
           v.coverPos = cov;
@@ -1640,6 +2293,12 @@ export class Game implements GameApi {
       this.subT -= dtReal;
       if (this.subT <= 0) ui.set({ subtitle: null });
     }
+    // the queue owns its own clock so a long phrase is never cut by the
+    // witness pass that set subT directly
+    if (this.sayHold > 0) {
+      this.sayHold -= dtReal;
+      if (this.sayHold <= 0 && this.sayQueue.length) this.flushSay();
+    }
     if (this.hintT > 0) {
       this.hintT -= dtReal;
       if (this.hintT <= 0) ui.set({ hint: false });
@@ -1653,10 +2312,30 @@ export class Game implements GameApi {
         prompt = 'Связывание…';
         progress = p.cuff.t / 1.8;
       } else if (it && !p.wheelOpen) {
-        prompt = it.type === 'talk' ? 'E — поговорить' : it.type === 'order' ? 'Удерживать E — приказы' : it.actor.faction === 'hostage' ? 'E — надеть стяжки' : 'E — надеть наручники';
+        prompt =
+          it.type === 'talk'
+            ? 'E — поговорить'
+            : it.type === 'order'
+              ? 'Удерживать E — приказы'
+              : it.type === 'window'
+                ? 'E / Space — перелезть через окно'
+                : it.type === 'crate'
+                  ? 'E — тактический ящик со снаряжением'
+                  : it.actor.faction === 'hostage'
+                    ? 'E — надеть стяжки'
+                    : 'E — надеть наручники';
         if (it.type === 'order' && p.eDown) progress = Math.min(1, p.eT / 0.4);
       }
-      ui.set({ prompt, progress, crosshair: p.drawn > 0.9 && p.aim < 0.3 && !p.cuff });
+      ui.set({
+        prompt,
+        progress,
+        crosshair: p.drawn > 0.9 && p.aim < 0.3 && !p.cuff && !p.loadout,
+        // condition readout: stamina while jogging, plate integrity once hit
+        stamina: p.stamina,
+        plate: clamp((this.player.plate ?? 100) / 100, 0, 1),
+        running: p.sprint > 0.5,
+      });
+      this.tintCrate(!!it && it.type === 'crate');
       // markers
       const markers: Marker[] = [];
       const cam = this.engine.camera;
@@ -1720,14 +2399,34 @@ export class Game implements GameApi {
       const shY = (Math.sin(t * 29 + 2) + Math.sin(t * 53)) * 0.5 * tr * 0.05;
       const lack = clamp(1 - a.vitality / 100, 0, 1);
       const breath = Math.sin(t * (1.3 + lack * 2.6)) * (0.0035 + lack * 0.012);
-      euler.set(p.pitch + p.kickP + shP + breath, p.yaw + p.kickY + shY, Math.sin(t * 37) * tr * 0.04 + (p.concuss > 0 ? Math.sin(t * 0.9) * 0.03 : 0));
+      /*
+       * Tactical run feedback. A jog is not a sprint: the camera bobs with the
+       * step cycle and rolls slightly on each footfall, the weapon sway grows,
+       * and a wounded leg adds an asymmetric hitch so the limp is felt, not
+       * just read off the numbers.
+       */
+      const spd = Math.hypot(a.vel.x, a.vel.z);
+      const jog = p.sprint * clamp(spd / 2.4, 0, 1);
+      const bobP = Math.sin(t * 9.4) * 0.0075 * jog + Math.sin(t * 18.8) * 0.0022 * jog;
+      const limpP = p.limp * Math.sin(t * 3.1) * 0.012;
+      euler.set(
+        p.pitch + p.kickP + shP + breath + bobP + limpP,
+        p.yaw + p.kickY + shY,
+        Math.sin(t * 37) * tr * 0.04 + (p.concuss > 0 ? Math.sin(t * 0.9) * 0.03 : 0) + Math.sin(t * 9.4) * 0.008 * jog + p.limp * 0.02 * Math.sin(t * 3.1),
+      );
       this.camQuat.setFromEuler(euler);
       fov -= p.aim * smooth(p.drawn) * 9;
       this.engine.focus.copy(a.pos);
     }
     // cinematic blend
     if (this.mode === 'dialog') {
-      const c = this.actors.find((x) => x.faction === 'coord')!;
+      const c = this.actors.find((x) => x.faction === 'coord');
+      // a missing coordinator must not throw inside the camera pass every frame
+      if (!c) {
+        this.mode = 'play';
+        this.cine.blend = 0;
+        return;
+      }
       const head = V(c.pos.x, 1.66, c.pos.z);
       const fwd = V(Math.sin(c.yaw), 0, Math.cos(c.yaw));
       const right = V(Math.cos(c.yaw), 0, -Math.sin(c.yaw));

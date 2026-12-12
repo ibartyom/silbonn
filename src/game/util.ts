@@ -61,6 +61,8 @@ export interface Box {
   walk?: boolean;
   /** glass: blocks bullets only, never sight lines, nav or bodies */
   pane?: boolean;
+  /** index into World.windows for a pane volume */
+  paneId?: number;
 }
 
 export function rayBox(ox: number, oy: number, oz: number, dx: number, dy: number, dz: number, b: Box, maxT: number): number {

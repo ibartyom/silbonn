@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { mat } from './materials';
 import { flashTexture } from './textures';
 
-export type WeaponKind = 'glock' | 'rifle' | 'smg';
+export type WeaponKind = 'glock' | 'rifle' | 'smg' | 'carbine' | 'shotgun' | 'heavy' | 'sawed';
 
 export interface WeaponDef {
   id: WeaponKind;
@@ -16,6 +16,16 @@ export interface WeaponDef {
   lowAngle: number;
   reach: number;
   twoHand: boolean;
+  /** damage multiplier applied to every anatomical hit */
+  power?: number;
+  /** pellets per trigger pull (shotguns) */
+  pellets?: number;
+  /** extra spread in degrees added to the AI/player spread */
+  spread?: number;
+  /** short human name for the tactical UI */
+  title?: string;
+  /** true for full-auto weapons, used for audio / recoil cadence */
+  auto?: boolean;
 }
 
 let flashTex: THREE.CanvasTexture | null = null;
@@ -82,6 +92,9 @@ export function buildGlock(tint = 0x1b1c1e): WeaponModel {
     lowAngle: 0.85,
     reach: 0.46,
     twoHand: true,
+    power: 0.85,
+    spread: 0.15,
+    title: 'Glock-17',
   };
   const m = new WeaponModel(def);
   const metal = mat(tint, 0.34, 0.75, 0.5);
@@ -126,6 +139,10 @@ export function buildRifle(kind: 'rifle' | 'smg' = 'rifle'): WeaponModel {
     lowAngle: 0.95,
     reach: 0.34,
     twoHand: true,
+    power: smg ? 0.78 : 1,
+    spread: smg ? 0.7 : 0,
+    title: smg ? 'ПП «Вихрь»' : 'Винтовка КБР',
+    auto: true,
   };
   const m = new WeaponModel(def);
   const metal = mat(0x1d1f22, 0.4, 0.7, 0.45);
@@ -152,15 +169,170 @@ export function buildRifle(kind: 'rifle' | 'smg' = 'rifle'): WeaponModel {
   return m;
 }
 
+export function buildCarbine(): WeaponModel {
+  const def: WeaponDef = {
+    id: 'carbine',
+    mag: 20,
+    rate: 0.115,
+    eyeDist: 0.25,
+    eyeDrop: 0.095,
+    gripR: new THREE.Vector3(0, -0.055, -0.02),
+    gripL: new THREE.Vector3(0, -0.035, 0.3),
+    muzzle: new THREE.Vector3(0, 0.048, 0.6),
+    lowAngle: 0.95,
+    reach: 0.32,
+    twoHand: true,
+    power: 1.25,
+    spread: -0.4,
+    title: 'Карабин 5.56',
+    auto: true,
+  };
+  const m = new WeaponModel(def);
+  const metal = mat(0x22252a, 0.38, 0.72, 0.45);
+  const poly = mat(0x2d3226, 0.62, 0.08, 0.3);
+  m.group.add(box(0.048, 0.072, 0.38, metal, 0, 0.042, 0.1));
+  m.group.add(box(0.052, 0.058, 0.22, poly, 0, 0.038, 0.33));
+  const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.0095, 0.0095, 0.26, 8), metal);
+  bar.rotation.x = Math.PI / 2;
+  bar.position.set(0, 0.048, 0.53);
+  bar.castShadow = true;
+  m.group.add(bar);
+  m.group.add(box(0.038, 0.082, 0.22, poly, 0, 0.004, -0.19));
+  m.group.add(box(0.032, 0.088, 0.04, poly, 0, -0.058, -0.025, 0.25));
+  m.group.add(box(0.034, 0.046, 0.12, mat(0x0c0c0d, 0.4, 0.5), 0, 0.1, 0.07));
+  m.group.add(box(0.024, 0.024, 0.1, metal, 0.0, 0.042, -0.31));
+  const mag = new THREE.Group();
+  mag.add(box(0.03, 0.14, 0.048, mat(0x0e0f10, 0.5, 0.2), 0, -0.09, 0.09, 0.16));
+  m.mag = mag;
+  m.group.add(mag);
+  m.muzzle.position.copy(def.muzzle);
+  m.group.add(m.muzzle);
+  m.flash.position.copy(def.muzzle);
+  m.group.add(m.flash);
+  return m;
+}
+
+export function buildShotgun(sawed = false): WeaponModel {
+  const def: WeaponDef = {
+    id: sawed ? 'sawed' : 'shotgun',
+    mag: sawed ? 2 : 6,
+    rate: sawed ? 0.85 : 0.78,
+    eyeDist: 0.3,
+    eyeDrop: 0.085,
+    gripR: new THREE.Vector3(0, -0.05, -0.02),
+    gripL: new THREE.Vector3(0, -0.03, sawed ? 0.18 : 0.34),
+    muzzle: new THREE.Vector3(0, 0.05, sawed ? 0.44 : 0.82),
+    lowAngle: 0.95,
+    reach: 0.3,
+    twoHand: true,
+    power: sawed ? 1.15 : 1.05,
+    pellets: sawed ? 7 : 9,
+    spread: 5.2,
+    title: sawed ? 'Обрез 12к' : 'Дробовик 12к',
+    auto: false,
+  };
+  const m = new WeaponModel(def);
+  const wood = mat(0x5a3d24, 0.78, 0.02, 0.35);
+  const metal = mat(0x1e2024, 0.42, 0.7, 0.45);
+  m.group.add(box(0.05, 0.062, sawed ? 0.5 : 1.04, metal, 0, 0.045, sawed ? 0.14 : 0.3));
+  const tube = new THREE.Mesh(new THREE.CylinderGeometry(0.017, 0.017, sawed ? 0.42 : 0.84, 8), metal);
+  tube.rotation.x = Math.PI / 2;
+  tube.position.set(0, 0.02, sawed ? 0.16 : 0.26);
+  tube.castShadow = true;
+  m.group.add(tube);
+  m.group.add(box(0.056, 0.09, sawed ? 0.2 : 0.32, wood, 0, -0.012, sawed ? -0.15 : -0.26));
+  m.group.add(box(0.034, 0.09, 0.042, wood, 0, -0.055, -0.06, 0.25));
+  m.group.add(box(0.04, 0.05, 0.1, wood, 0, 0.05, sawed ? 0.06 : 0.12));
+  m.muzzle.position.copy(def.muzzle);
+  m.group.add(m.muzzle);
+  m.flash.position.copy(def.muzzle);
+  m.group.add(m.flash);
+  return m;
+}
+
+export function buildHeavy(tint = 0x232528): WeaponModel {
+  const def: WeaponDef = {
+    id: 'heavy',
+    mag: 12,
+    rate: 0.19,
+    eyeDist: 0.4,
+    eyeDrop: 0.08,
+    gripR: new THREE.Vector3(0, -0.05, -0.012),
+    gripL: new THREE.Vector3(0.012, -0.085, 0.02),
+    muzzle: new THREE.Vector3(0, 0.034, 0.2),
+    lowAngle: 0.85,
+    reach: 0.44,
+    twoHand: true,
+    power: 1.7,
+    spread: 0.6,
+    title: 'Тяжёлый пистолет .45',
+    auto: false,
+  };
+  const m = new WeaponModel(def);
+  const metal = mat(tint, 0.3, 0.8, 0.5);
+  const poly = mat(0x151618, 0.6, 0.05, 0.3);
+  const slide = new THREE.Group();
+  slide.add(box(0.034, 0.04, 0.21, metal, 0, 0.03, 0.08));
+  slide.add(box(0.013, 0.013, 0.02, metal, 0, 0.028, 0.19));
+  slide.add(box(0.005, 0.009, 0.009, mat(0xe8e8e8, 0.5), 0, 0.053, 0.178));
+  m.slide = slide;
+  m.slideRest = 0;
+  m.group.add(slide);
+  m.group.add(box(0.032, 0.024, 0.19, poly, 0, 0.0, 0.07));
+  m.group.add(box(0.034, 0.11, 0.056, poly, 0, -0.062, -0.008, 0.2));
+  m.group.add(box(0.03, 0.02, 0.06, poly, 0, -0.03, 0.06));
+  const mag = new THREE.Group();
+  mag.add(box(0.028, 0.11, 0.046, mat(0x0e0e0f, 0.5, 0.2), 0, -0.11, -0.028, 0.2));
+  m.mag = mag;
+  m.group.add(mag);
+  m.muzzle.position.copy(def.muzzle);
+  m.group.add(m.muzzle);
+  m.flash.position.copy(def.muzzle);
+  m.group.add(m.flash);
+  return m;
+}
+
+/** human-readable label of a weapon kind, used by the loadout UI and HUD */
+export const WEAPON_NAMES: Record<WeaponKind, string> = {
+  glock: 'Glock-17',
+  rifle: 'Винтовка КБР',
+  smg: 'ПП «Вихрь»',
+  carbine: 'Карабин 5.56',
+  shotgun: 'Дробовик 12к',
+  heavy: 'Тяжёлый пистолет .45',
+  sawed: 'Обрез 12к',
+};
+
+export function buildWeapon(kind: WeaponKind, tint?: number): WeaponModel {
+  switch (kind) {
+    case 'glock':
+      return buildGlock(tint);
+    case 'rifle':
+      return buildRifle('rifle');
+    case 'smg':
+      return buildRifle('smg');
+    case 'carbine':
+      return buildCarbine();
+    case 'shotgun':
+      return buildShotgun(false);
+    case 'sawed':
+      return buildShotgun(true);
+    default:
+      return buildHeavy(tint);
+  }
+}
+
 export class WeaponInstance {
   model: WeaponModel;
   ammo: number;
   cd = 0;
   recoil = 0;
+  /** sustained-fire bloom, decays while the trigger is released */
+  recoilAcc = 0;
   reload = -1;
   flashT = 0;
   constructor(public kind: WeaponKind, tint?: number) {
-    this.model = kind === 'glock' ? buildGlock(tint) : buildRifle(kind);
+    this.model = buildWeapon(kind, tint);
     this.ammo = this.model.def.mag;
   }
   get def() {

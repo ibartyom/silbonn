@@ -50,6 +50,19 @@ export class Actor {
   torsoHit = 0;
   limp = 0;
   limpSide = 0;
+  /** ballistic plate integrity 0..100; absorbs torso energy while it lasts */
+  plate = 100;
+  /** stable index into the KBR wedge table */
+  wedge = -1;
+  /** formation hysteresis: true while the soldier is closing on his slot */
+  chasing = false;
+  /** window vault timer: >0 while crossing a broken pane */
+  winT = 0;
+  winId = -1;
+  /** sprint stamina 0..1, drained by the tactical run */
+  stamina = 1;
+  /** KBR role: assault troopers carry long guns, field agents only a sidearm */
+  role: 'trooper' | 'agent' = 'trooper';
   weapon: WeaponInstance | null = null;
   /** backup pistol for the false-surrender trick */
   sidearm: WeaponInstance | null = null;
@@ -160,6 +173,7 @@ export interface GameApi {
   difficulty: number;
   playerAimDir: THREE.Vector3;
   los(a: THREE.Vector3, b: THREE.Vector3): boolean;
+  canShootFrom(a: Actor, x: number, z: number, layer: number, t: Actor): boolean;
   fire(a: Actor, target: THREE.Vector3, spreadDeg: number): boolean;
   say(who: string, text: string): void;
   surrender(a: Actor): void;

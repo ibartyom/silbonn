@@ -71,7 +71,30 @@ export interface UIState {
   hint: boolean;
   skipHint: boolean;
   crosshair: boolean;
+  /** 0..1 tactical-run stamina and 0..1 body armour plate integrity */
+  stamina: number;
+  plate: number;
+  running: boolean;
   report: Report | null;
+  /** calm equipment window of the tactical crate */
+  loadout: LoadoutState | null;
+}
+
+export interface LoadoutGun {
+  kind: string;
+  title: string;
+  /** 0..1 bars for the UI */
+  power: number;
+  rate: number;
+  control: number;
+  ammo: number;
+  note: string;
+}
+
+export interface LoadoutState {
+  guns: LoadoutGun[];
+  sel: number;
+  current: string;
 }
 
 let state: UIState = {
@@ -88,23 +111,61 @@ let state: UIState = {
   hint: false,
   skipHint: false,
   crosshair: false,
+  stamina: 1,
+  plate: 1,
+  running: false,
   report: null,
+  loadout: null,
 };
 const listeners = new Set<() => void>();
 
-export const ui = {
-  get: () => state,
-  set(p: Partial<UIState>) {
-    let changed = false;
-    for (const k in p) {
-      if ((state as any)[k] !== (p as any)[k]) {
-        changed = true;
-        break;
-      }
+/**
+ * Frame-batched store.
+ *
+ * The render loop used to call `set` a dozen times per frame (prompt, markers,
+ * crosshair, subtitle, hints...), and every single call re-rendered the whole
+ * React tree *inside* the requestAnimationFrame callback. When several NPCs
+ * shouted in the same frame the subtree was rebuilt again and again within one
+ * tick, which could stall the presentation for a visible beat - the "frozen
+ * frame after a phrase" symptom. Updates issued between `beginFrame()` and
+ * `endFrame()` are merged into one shallow patch and notify subscribers once.
+ */
+let pending: Partial<UIState> | null = null;
+let merged: UIState | null = null;
+
+function apply(p: Partial<UIState>) {
+  let changed = false;
+  for (const k in p) {
+    if ((state as any)[k] !== (p as any)[k]) {
+      changed = true;
+      break;
     }
-    if (!changed) return;
-    state = { ...state, ...p };
-    listeners.forEach((l) => l());
+  }
+  if (!changed) return;
+  state = { ...state, ...p };
+  merged = null;
+  listeners.forEach((l) => l());
+}
+
+export const ui = {
+  get: () => merged ?? state,
+  set(p: Partial<UIState>) {
+    if (pending) {
+      Object.assign(pending, p);
+      merged = { ...state, ...pending };
+      return;
+    }
+    apply(p);
+  },
+  beginFrame() {
+    if (!pending) pending = {};
+  },
+  endFrame() {
+    if (!pending) return;
+    const p = pending;
+    pending = null;
+    merged = null;
+    apply(p);
   },
   subscribe(fn: () => void) {
     listeners.add(fn);

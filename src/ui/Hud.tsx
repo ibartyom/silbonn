@@ -62,6 +62,83 @@ function Wheel({ items, sel }: { items: string[]; sel: number }) {
   );
 }
 
+function Bar({ v, tone = 'light' }: { v: number; tone?: 'light' | 'warm' }) {
+  return (
+    <div className="h-[3px] w-full bg-white/10">
+      <div
+        className="h-[3px]"
+        style={{ width: `${Math.round(Math.min(1, Math.max(0, v)) * 100)}%`, background: tone === 'warm' ? '#d8b26a' : 'rgba(255,255,255,0.78)' }}
+      />
+    </div>
+  );
+}
+
+/**
+ * Equipment window of the tactical crate.
+ * Deliberately calm: the simulation is not paused by the crate, but the layout
+ * matches the pause/settings panels (thin rules, tracked caps, muted gold).
+ */
+function Loadout({ s }: { s: UIState['loadout'] }) {
+  if (!s) return null;
+  const gun = s.guns[s.sel];
+  return (
+    <div className="absolute inset-0 flex items-center justify-center fade-in pointer-events-none" style={{ animationDuration: '0.22s' }}>
+      <div className="absolute inset-0" style={{ background: 'radial-gradient(ellipse at center, rgba(0,0,0,0.28) 0%, rgba(0,0,0,0.55) 70%, rgba(0,0,0,0.7) 100%)' }} />
+      <div className="relative w-[min(860px,88vw)]">
+        <div className="flex items-end justify-between mb-4">
+          <div>
+            <div className="trk text-[10px] text-white/45">Тактический ящик КБР</div>
+            <div className="seg text-[22px] text-white/90 mt-1">Снаряжение партии</div>
+          </div>
+          <div className="text-right">
+            <div className="trk-s text-[9px] text-white/40">Сейчас в руках</div>
+            <div className="text-[13px] text-white/80">{s.current}</div>
+          </div>
+        </div>
+        <div className="hair mb-5" />
+        <div className="grid grid-cols-4 gap-3">
+          {s.guns.map((g, i) => (
+            <div
+              key={g.kind}
+              className="relative px-4 py-4 transition-colors"
+              style={{
+                border: i === s.sel ? '1px solid rgba(216,178,106,0.6)' : '1px solid rgba(255,255,255,0.09)',
+                background: i === s.sel ? 'rgba(216,178,106,0.07)' : 'rgba(255,255,255,0.015)',
+              }}
+            >
+              <div className="trk-s text-[9px] text-white/35">0{i + 1}</div>
+              <div className="seg text-[14px] text-white/85 mt-1 leading-tight h-9">{g.title}</div>
+              <div className="mt-3 space-y-2">
+                <div>
+                  <div className="trk-s text-[8px] text-white/30 mb-1">Урон</div>
+                  <Bar v={g.power} tone="warm" />
+                </div>
+                <div>
+                  <div className="trk-s text-[8px] text-white/30 mb-1">Темп</div>
+                  <Bar v={g.rate} />
+                </div>
+                <div>
+                  <div className="trk-s text-[8px] text-white/30 mb-1">Контроль</div>
+                  <Bar v={g.control} />
+                </div>
+              </div>
+              <div className="mt-3 text-[10px] text-white/45 tabular-nums">Магазин · {g.ammo}</div>
+            </div>
+          ))}
+        </div>
+        <div className="mt-5 px-1 min-h-[52px]">
+          <div className="seg text-[13px] text-white/70">{gun?.note ?? ''}</div>
+        </div>
+        <div className="hair mt-4 mb-3" />
+        <div className="flex items-center justify-between trk-s text-[9px] text-white/40">
+          <div>A / D — выбор · E — взять · Esc — оставить как есть</div>
+          <div>Броня: плита КБР · пистолет остаётся при вас</div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function Hud({ s }: { s: UIState }) {
   const lb = s.letterbox;
   return (
@@ -71,6 +148,22 @@ export function Hud({ s }: { s: UIState }) {
       <div className="absolute left-0 right-0 bottom-0 bg-black" style={{ height: `${lb * 12}vh` }} />
 
       {s.crosshair && <div className="absolute left-1/2 top-1/2 w-[3px] h-[3px] -ml-[1.5px] -mt-[1.5px] rounded-full bg-white/50" />}
+
+      {/* condition: stamina while jogging, plate integrity once the vest is hit */}
+      {(s.running || s.stamina < 0.99 || s.plate < 0.99) && (
+        <div className="absolute left-1/2 top-[calc(50%+26px)] -translate-x-1/2 w-[92px] space-y-[4px]">
+          {(s.running || s.stamina < 0.99) && (
+            <div className="h-[2px] w-full bg-white/12">
+              <div className="h-[2px] bg-white/60" style={{ width: `${Math.round(s.stamina * 100)}%` }} />
+            </div>
+          )}
+          {s.plate < 0.99 && (
+            <div className="h-[2px] w-full bg-white/12">
+              <div className="h-[2px]" style={{ width: `${Math.round(s.plate * 100)}%`, background: s.plate > 0.35 ? 'rgba(216,178,106,0.85)' : 'rgba(214,106,84,0.9)' }} />
+            </div>
+          )}
+        </div>
+      )}
 
       {/* markers */}
       {s.markers.map((m) => (
@@ -120,11 +213,14 @@ export function Hud({ s }: { s: UIState }) {
       {/* radial menu */}
       {s.wheel && <Wheel items={s.wheel.items} sel={s.wheel.sel} />}
 
+      {/* tactical crate / equipment window: calm, same language as the menus */}
+      {s.loadout && <Loadout s={s.loadout} />}
+
       {/* control hints */}
       {s.hint && (
         <div className="absolute left-[3vw] bottom-[4vh] text-[10px] trk-s text-white/45 leading-[2] fade-in">
-          <div>WASD — движение · C — присед</div>
-          <div>1 — оружие · Shift — прицел · ЛКМ — огонь</div>
+          <div>WASD — движение · C — присед · Shift — бег</div>
+          <div>ПКМ — прицел · ЛКМ — огонь · 1 — оружие</div>
           <div>E — действие · удерживать E у бойца — приказы</div>
         </div>
       )}
