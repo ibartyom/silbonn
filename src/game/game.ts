@@ -2308,6 +2308,13 @@ export class Game implements GameApi {
       ['— задержаны', String(s.crimArrested)],
       ['— ликвидированы', String(s.crimKilled)],
       ['Заложники эвакуированы', `${this.actors.filter((a) => a.faction === 'hostage' && a.alive && a.safe).length} из ${this.nHost}`],
+      /*
+       * Rescue breakdown: the agents lead civilians out, the player cuffs them.
+       * Showing both makes the field-agent duty visible in the debrief instead
+       * of the number appearing from nowhere.
+       */
+      ['— выведены агентами', String(this.actors.filter((a) => a.faction === 'hostage' && a.alive && a.safe && a.escorted).length)],
+      ['— освобождены вами', String(this.actors.filter((a) => a.faction === 'hostage' && a.alive && a.safe && !a.escorted && a.cuffed).length)],
       ['Заложники погибли', String(s.hostKilled)],
       ['Потери отряда', String(s.agentsLost + (this.player.alive ? 0 : 1))],
       ['Огонь по гражданским', String(s.friendly)],
