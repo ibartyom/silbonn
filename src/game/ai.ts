@@ -2,12 +2,16 @@ import * as THREE from 'three';
 import type { Actor, GameApi } from './actor';
 import { clamp, angDiff } from './util';
 import type { Room } from './world';
+import { FLOOR_H } from './world';
+import type { StairCore } from './nav';
 
 const V = () => new THREE.Vector3();
 const _e = V();
 const _c = V();
 const _d = V();
 const _z = V();
+const _f = V();
+const _h = V();
 
 export class AI {
   constructor(private g: GameApi) {}
@@ -16,6 +20,12 @@ export class AI {
     a.nodT = Math.max(0, a.nodT - dt);
     a.intent.nod = a.nodT > 0 ? 1 - a.nodT / 0.7 : 0;
     a.panic = Math.max(0, a.panic - dt * 0.15);
+    a.shock = Math.max(0, a.shock - dt);
+    a.screamT = Math.max(0, a.screamT - dt);
+    a.stateT += dt;
+    a.stepT += dt;
+    if (a.ragdoll && !a.downed) return;
+    if (a.downed) return this.downed(a, dt);
     switch (a.faction) {
       case 'crim':
         return this.crim(a, dt);
@@ -30,56 +40,235 @@ export class AI {
 
   // ---------- helpers ----------
   private eye(a: Actor, out: THREE.Vector3) {
-    return out.set(a.pos.x, 1.62 - a.crouch * 0.55 - (a.intent.pose === 'kneel' ? 0.55 : 0), a.pos.z);
+    return out.set(a.pos.x, a.groundY + 1.62 - a.crouch * 0.55 - (a.intent.pose === 'kneel' ? 0.55 : 0), a.pos.z);
   }
   private chest(t: Actor, out: THREE.Vector3) {
-    return out.set(t.pos.x, 1.28 - t.crouch * 0.5 - (t.intent.pose === 'kneel' ? 0.5 : 0), t.pos.z);
+    return out.set(t.pos.x, t.groundY + 1.28 - t.crouch * 0.5 - (t.intent.pose === 'kneel' ? 0.5 : 0) - (t.ragdoll ? 0.6 : 0), t.pos.z);
   }
   private canSee(a: Actor, t: Actor, maxD: number, fovCos: number) {
     const dx = t.pos.x - a.pos.x;
     const dz = t.pos.z - a.pos.z;
+    const dy = t.groundY - a.groundY;
     const d = Math.hypot(dx, dz);
     if (d > maxD) return false;
+    // vertical separation: through a floor slab or across a well is fine, but cap it
+    if (Math.abs(dy) > FLOOR_H * 2.05) return false;
     if (d > 0.5 && fovCos > -1) {
       const dot = (dx * Math.sin(a.yaw) + dz * Math.cos(a.yaw)) / d;
       if (dot < fovCos) return false;
     }
     return this.g.los(this.eye(a, _e), this.chest(t, _c));
   }
-  goTo(a: Actor, gx: number, gz: number, speed: number, dt: number): boolean {
+  /**
+   * Move along a layered path. Returns true on arrival. The scripted stair
+   * climb lives here: when the next waypoint is on another floor the actor is
+   * locked to the core's footprint, lerped along its legs and finally snapped
+   * to the landing cell of the target floor.
+   */
+  goTo(a: Actor, gx: number, gz: number, speed: number, dt: number, layer = a.layer): boolean {
+    // a body on the floor drags itself; it never walks a nav path across slabs
+    if (a.downed || a.crawlT > 0) {
+      this.stop(a, dt);
+      return false;
+    }
     const g = this.g;
-    if (Math.hypot(gx - a.pos.x, gz - a.pos.z) < 0.45) {
+    if (a.stairCore >= 0) {
+      this.climb(a, dt);
+      return a.stairCore < 0 && a.layer === layer && Math.hypot(gx - a.pos.x, gz - a.pos.z) < 0.6;
+    }
+    if (layer === a.layer && Math.hypot(gx - a.pos.x, gz - a.pos.z) < 0.45) {
       a.path = null;
       a.goalX = 1e9;
       g.moveActor(a, _z.set(0, 0, 0), dt);
       return true;
     }
     a.repathT -= dt;
-    if (a.repathT <= 0 || Math.hypot(gx - a.goalX, gz - a.goalZ) > 0.8) {
+    const stale = a.repathT <= 0 || Math.hypot(gx - a.goalX, gz - a.goalZ) > 0.9 || layer !== a.goalLayer;
+    if (stale) {
       a.goalX = gx;
       a.goalZ = gz;
-      a.repathT = 1.2 + Math.random() * 0.6;
-      a.path = g.world.nav.findPath(a.pos.x, a.pos.z, gx, gz);
+      a.goalLayer = layer;
+      a.repathT = 1.1 + Math.random() * 0.5;
+      a.path = g.world.nav.findPathLayered(a.pos.x, a.pos.z, a.layer, gx, gz, layer);
       a.pathI = 0;
     }
-    if (!a.path) {
+    if (!a.path || !a.path.length) {
       g.moveActor(a, _z.set(0, 0, 0), dt);
+      // straight-line fallback so a glitch never freezes an actor forever
+      const dx = gx - a.pos.x;
+      const dz = gz - a.pos.z;
+      const l = Math.hypot(dx, dz);
+      if (l > 0.6 && layer === a.layer) {
+        a.yawGoal = Math.atan2(dx, dz);
+        g.moveActor(a, _d.set((dx / l) * speed * 0.6, 0, (dz / l) * speed * 0.6), dt);
+      }
       return false;
     }
-    while (a.pathI < a.path.length - 1 && Math.hypot(a.path[a.pathI].x - a.pos.x, a.path[a.pathI].z - a.pos.z) < 0.4) a.pathI++;
-    const wp = a.path[a.pathI];
+    /*
+     * Path bookkeeping. A node carrying `stair` is a portal foothold: the AI
+     * must walk onto it and only then start the scripted climb, so it is never
+     * skipped by the "close enough" rule. Otherwise an agent standing a step
+     * away would jump straight to the landing node on the upper floor and
+     * glide through the slab.
+     */
+    while (a.pathI < a.path.length - 1) {
+      const cur = a.path[a.pathI];
+      const dCur = Math.hypot(cur.x - a.pos.x, cur.z - a.pos.z);
+      if (cur.stair !== undefined && a.layer === cur.layer) break;
+      if (dCur < 0.42) a.pathI++;
+      else break;
+    }
+    let wp = a.path[a.pathI];
+    if (wp.stair !== undefined && a.layer === wp.layer) {
+      const core = this.g.world.nav.stairs[wp.stair];
+      const d = Math.hypot(wp.x - a.pos.x, wp.z - a.pos.z);
+      if (core && d < 0.95) {
+        const next = a.path[a.pathI + 1];
+        this.beginClimb(a, core, next && next.layer < a.layer ? -1 : 1);
+        return false;
+      }
+      _d.set(wp.x - a.pos.x, 0, wp.z - a.pos.z);
+      const l = _d.length() || 1;
+      a.yawGoal = Math.atan2(_d.x / l, _d.z / l);
+      g.moveActor(a, _d.multiplyScalar(speed * 0.9), dt);
+      return false;
+    }
+    // stair hop whose foothold was already consumed
+    if (wp.layer !== a.layer) {
+      const core = wp.stair !== undefined ? this.g.world.nav.stairs[wp.stair] : null;
+      if (core) {
+        this.beginClimb(a, core, wp.layer > a.layer ? 1 : -1);
+        return false;
+      }
+      a.repathT = 0;
+    }
     _d.set(wp.x - a.pos.x, 0, wp.z - a.pos.z);
     const l = _d.length();
-    if (l < 0.08) {
+    if (l < 0.09) {
       g.moveActor(a, _z.set(0, 0, 0), dt);
       return a.pathI >= a.path.length - 1;
     }
     _d.multiplyScalar(1 / l);
     a.yawGoal = Math.atan2(_d.x, _d.z);
-    const sp = speed * a.speedMul * (1 - a.limp * 0.55);
+    const sp = speed * a.speedMul * (1 - a.limp * 0.55) * (a.shock > 0 ? 0.75 : 1) * (a.crouch > 0.55 ? 0.62 : 1);
     g.moveActor(a, _d.multiplyScalar(sp), dt);
     return false;
   }
+
+  private beginClimb(a: Actor, core: StairCore, dir: 1 | -1) {
+    a.stairCore = this.g.world.nav.stairs.indexOf(core);
+    a.stairDir = dir;
+    a.stairT = 0;
+    a.stairLen = core.len;
+    a.path = null;
+    a.intent.crouch = 0;
+    a.crouchGoal = 0;
+    a.crouch = 0;
+  }
+
+  /**
+   * Scripted climb along the core legs. The walkable height is sampled from
+   * the same legs the player uses, so both climb the identical ramp.
+   */
+  private climb(a: Actor, dt: number) {
+    const nav = this.g.world.nav;
+    const core = nav.stairs[a.stairCore];
+    if (!core) {
+      a.stairCore = -1;
+      a.yOff = 0;
+      return;
+    }
+    const speed = 2.0 * a.speedMul;
+    a.stairT += (dt * speed) / Math.max(1, core.len);
+    const t = clamp(a.stairT, 0, 1);
+    // progress from bottom to top regardless of travel direction
+    const fromBottom = a.stairDir > 0;
+    const p = fromBottom ? t : 1 - t;
+    const legs = core.legs;
+    const total = core.len;
+    let dist = p * total;
+    let x = core.entry.x;
+    let z = core.entry.z;
+    let y = core.from * FLOOR_H;
+    // entry landing (half of the first lane) then each leg in sequence
+    const legLen = (l: (typeof legs)[number]) => Math.abs(l.b - l.a);
+    const landing = 0.7;
+    if (dist < landing) {
+      x = core.entry.x;
+      z = core.entry.z;
+      y = core.from * FLOOR_H;
+    } else {
+      dist -= landing;
+      let done = false;
+      for (let i = 0; i < legs.length; i++) {
+        const l = legs[i];
+        const len = legLen(l);
+        if (dist <= len || i === legs.length - 1) {
+          const k = clamp(dist / len, 0, 1);
+          const along = l.a + (l.b - l.a) * k;
+          const mid = (l.minX + l.maxX) / 2;
+          const midZ = (l.minZ + l.maxZ) / 2;
+          if (l.axis === 'x') {
+            x = along;
+            z = midZ;
+          } else {
+            x = mid;
+            z = along;
+          }
+          y = l.y0 + (l.y1 - l.y0) * k;
+          done = true;
+          break;
+        }
+        dist -= len;
+        // crossing between legs: the half landing
+        if (i < legs.length - 1) {
+          const nl = legs[i + 1];
+          void nl;
+          const half = 0.55;
+          if (dist < half) {
+            x = (l.maxX + l.minX) / 2 + Math.sign(l.b - l.a) * 0.5;
+            z = (l.minZ + l.maxZ + nl.minZ + nl.maxZ) / 4;
+            y = l.y1;
+            done = true;
+            break;
+          }
+          dist -= half;
+        }
+      }
+      if (!done) {
+        x = core.exit.x;
+        z = core.exit.z;
+        y = core.to * FLOOR_H;
+      }
+    }
+    a.pos.x = x;
+    a.pos.z = z;
+    if (fromBottom) {
+      a.layer = core.from;
+      a.yOff = y - core.from * FLOOR_H;
+    } else {
+      a.layer = core.to;
+      a.yOff = y - core.from * FLOOR_H;
+    }
+    a.vel.set(0, 0, 0);
+    a.rig.root.position.set(a.pos.x, y, a.pos.z);
+    // face the climb direction
+    a.yawGoal = fromBottom ? Math.atan2(1, 0) + (legs.length ? 0 : 0) : Math.atan2(-1, 0);
+    // legs run along x, so face along +x when climbing, -x when descending
+    a.yawGoal = fromBottom ? Math.PI / 2 * Math.sign(legs[0].b - legs[0].a) : -Math.PI / 2 * Math.sign(legs[0].b - legs[0].a);
+    a.yaw = a.yawGoal;
+    if (t >= 1) {
+      const exit = fromBottom ? core.exit : core.entry;
+      a.stairCore = -1;
+      a.yOff = 0;
+      a.layer = fromBottom ? core.to : core.from;
+      a.pos.x = exit.x;
+      a.pos.z = exit.z;
+      a.path = null;
+      a.repathT = 0;
+    }
+  }
+
   stop(a: Actor, dt: number) {
     this.g.moveActor(a, _z.set(0, 0, 0), dt);
   }
@@ -100,33 +289,64 @@ export class AI {
   private aimAt(a: Actor, t: Actor, jitter = 0) {
     const it = a.intent;
     this.chest(t, _c);
-    it.aimDir.set(_c.x - a.pos.x, _c.y - 1.5, _c.z - a.pos.z);
+    it.aimDir.set(_c.x - a.pos.x, _c.y - a.groundY - 1.5, _c.z - a.pos.z);
     if (jitter) it.aimDir.x += (Math.random() - 0.5) * jitter;
     it.aimDir.normalize();
     this.faceTo(a, t.pos.x, t.pos.z);
   }
+  /** cover spots on the actor's own floor only */
   findCover(a: Actor, threat: THREE.Vector3): THREE.Vector3 | null {
     const g = this.g;
     let best: THREE.Vector3 | null = null;
     let bd = 1e9;
-    for (const b of g.world.colliders) {
-      if (!b.cover) continue;
+    const y = a.layer * FLOOR_H;
+    for (const b of g.world.coversOn(a.layer)) {
+      if (b.maxY < y + 0.35 || b.minY > y + 1.5) continue;
       const cx = (b.minX + b.maxX) / 2;
       const cz = (b.minZ + b.maxZ) / 2;
       const d0 = Math.hypot(cx - a.pos.x, cz - a.pos.z);
-      if (d0 > 9) continue;
+      if (d0 > 10) continue;
       _d.set(cx - threat.x, 0, cz - threat.z);
       if (_d.lengthSq() < 0.01) continue;
       _d.normalize();
       const hd = Math.hypot(b.maxX - b.minX, b.maxZ - b.minZ) / 2;
-      const px = cx + _d.x * (hd * 0.85 + 0.6);
-      const pz = cz + _d.z * (hd * 0.85 + 0.6);
-      if (g.world.nav.isBlocked(px, pz)) continue;
-      if (g.los(_e.set(threat.x, 1.3, threat.z), _c.set(px, 0.95, pz))) continue;
-      const d = Math.hypot(px - a.pos.x, pz - a.pos.z) + Math.abs(px - threat.x) * 0.0;
+      for (const s of [1, -1]) {
+        const px = cx + _d.x * s * (hd * 0.85 + 0.7);
+        const pz = cz + _d.z * s * (hd * 0.85 + 0.7);
+        if (g.world.nav.isBlocked(px, pz, a.layer)) continue;
+        if (!g.world.nav.lineClear(px, pz, a.pos.x, a.pos.z, a.layer)) continue;
+        if (g.los(_e.set(threat.x, y + 1.3, threat.z), _c.set(px, y + 0.95, pz))) continue;
+        const d = Math.hypot(px - a.pos.x, pz - a.pos.z);
+        if (d < bd) {
+          bd = d;
+          best = new THREE.Vector3(px, y, pz);
+        }
+      }
+    }
+    return best;
+  }
+  /** reachable flank spot that can see the threat */
+  private findFlank(a: Actor, t: Actor): THREE.Vector3 | null {
+    const g = this.g;
+    let best: THREE.Vector3 | null = null;
+    let bd = 1e9;
+    const y = a.layer * FLOOR_H;
+    for (let i = 0; i < 12; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const rad = 2.5 + Math.random() * 6;
+      const px = a.pos.x + Math.sin(ang) * rad;
+      const pz = a.pos.z + Math.cos(ang) * rad;
+      if (g.world.nav.isBlocked(px, pz, a.layer)) continue;
+      if (!g.world.nav.lineClear(px, pz, a.pos.x, a.pos.z, a.layer)) continue;
+      if (!g.canShootFrom(a, px, pz, a.layer, t)) continue;
+      // flanking means changing the angle from the target's point of view
+      const cur = Math.atan2(a.pos.x - t.pos.x, a.pos.z - t.pos.z);
+      const nw = Math.atan2(px - t.pos.x, pz - t.pos.z);
+      if (Math.abs(angDiff(cur, nw)) < 0.5) continue;
+      const d = Math.hypot(px - a.pos.x, pz - a.pos.z);
       if (d < bd) {
         bd = d;
-        best = new THREE.Vector3(px, 0, pz);
+        best = new THREE.Vector3(px, y, pz);
       }
     }
     return best;
@@ -136,112 +356,209 @@ export class AI {
   private crim(a: Actor, dt: number) {
     const g = this.g;
     const it = a.intent;
-    if (a.downed) return;
     if (a.cuffed) {
       it.pose = 'kneel';
       it.hands = 'behind';
       this.stop(a, dt);
       return;
     }
-    if (a.surrendered || !a.weapon) {
+    if (a.state === 'falseSurrender') {
+      this.falseSurrender(a, dt);
+      return;
+    }
+    if (a.surrendered || (!a.weapon && a.state !== 'flee')) {
       if (!a.surrendered) g.surrender(a);
-      it.pose = 'kneel';
-      it.hands = 'up';
-      it.tremble = 0.5;
-      this.stop(a, dt);
+      this.surrenderPose(a, dt);
       return;
     }
-    a.senseT -= dt;
-    if (a.senseT <= 0) {
-      a.senseT = 0.14 + Math.random() * 0.08;
-      this.senseCrim(a);
-    }
-    if (a.morale < 28) {
-      g.surrender(a);
-      return;
-    }
-    a.reactT -= dt;
-    a.alertT = Math.max(0, a.alertT - dt);
-    const t = a.target;
-    const diff = g.difficulty;
+    // reload bookkeeping
     const w = a.weapon;
-    if (w.reload >= 0) {
-      w.reload += dt / 2.0;
+    if (w && w.reload >= 0) {
+      const dur = a.archetype === 'fighter' ? 1.7 : 2.1;
+      w.reload += dt / dur;
       if (w.reload >= 1) {
         w.reload = -1;
         w.ammo = w.def.mag;
       }
     }
-    const inCover = a.coverPos && Math.hypot(a.coverPos.x - a.pos.x, a.coverPos.z - a.pos.z) < 0.7;
-    if (t && g.time - a.lastSeenT < 0.4) {
-      a.alertT = 6;
-      const d = Math.hypot(t.pos.x - a.pos.x, t.pos.z - a.pos.z);
-      if (!a.coverPos && d > 4.5 && Math.random() < dt * 1.5) a.coverPos = this.findCover(a, t.pos);
-      if (a.coverPos && !inCover) {
-        this.goTo(a, a.coverPos.x, a.coverPos.z, 3.1, dt);
-        this.hold(a, 0.4);
+    a.senseT -= dt;
+    if (a.senseT <= 0) {
+      a.senseT = 0.12 + Math.random() * 0.08;
+      this.senseCrim(a, dt);
+    }
+    // morale collapse -> surrender (only from real pressure, see damage hooks)
+    if (a.morale <= 4 && a.state !== 'flee') {
+      const p = clamp((a.archetype === 'coward' ? 0.8 : 0.45) - g.difficulty * 0.1 + (a.falseArmed ? -0.2 : 0), 0.08, 0.85);
+      if (Math.random() < p * dt * 2.2) {
+        g.surrender(a);
+        return;
+      }
+    }
+    // witness-driven collapse (set by the kill pass) fires once
+    if (a.surrenderNow) {
+      a.surrenderNow = false;
+      g.surrender(a);
+      return;
+    }
+    // cowardly archetypes try to break contact instead of dying at their post
+    if (a.archetype === 'coward' && a.morale < 26 && a.state === 'fight') {
+      this.setState(a, 'flee');
+    }
+    if (a.shock > 0.6 && a.state === 'fight' && Math.random() < dt * 1.5) this.setState(a, 'stunned');
+    a.reactT -= dt;
+    a.alertT = Math.max(0, a.alertT - dt);
+    a.flinchT = Math.max(0, a.flinchT - dt);
+    const t = a.target;
+    const live = t && t.active && g.time - a.lastSeenT < 0.45;
+
+    switch (a.state) {
+      case 'patrol':
+        this.patrol(a, dt);
+        if (live) this.engage(a, t!, dt);
+        break;
+      case 'alert': {
+        const pos = a.alertPos ?? a.lastSeenPos;
+        this.hold(a, 0.7);
         it.crouch = 0;
-        a.crouchGoal = 0;
-        return;
+        if (a.coverPos && Math.hypot(a.coverPos.x - a.pos.x, a.coverPos.z - a.pos.z) > 0.8) this.goTo(a, a.coverPos.x, a.coverPos.z, 2.7, dt, a.coverLayer);
+        else if (this.goTo(a, pos.x, pos.z, 2.4, dt, a.layer)) this.setState(a, 'patrol');
+        if (live) this.engage(a, t!, dt);
+        else if (a.alertT <= 0) this.setState(a, 'patrol');
+        // look around while moving
+        if (!a.target) this.scan(a, dt);
+        break;
       }
-      this.stop(a, dt);
-      this.aimAt(a, t, 0.02);
-      this.hold(a, 1);
-      if (inCover) {
-        a.peekT -= dt;
-        if (a.peekT <= 0) {
-          a.hidden = !a.hidden;
-          a.peekT = a.hidden ? 0.8 + Math.random() * 1.2 : 1.6 + Math.random() * 1.6;
+      case 'fight':
+        this.engage(a, t!, dt);
+        break;
+      case 'reposition': {
+        this.hold(a, 0.35);
+        const dest = a.coverPos;
+        if (!dest) {
+          if (this.flankTry(a, dt)) return;
+          this.setState(a, 'fight');
+          break;
         }
-        a.crouchGoal = a.hidden ? 1 : 0.35;
-      } else a.crouchGoal = d > 9 ? 0.4 : 0;
-      if (!(inCover && a.hidden) && a.reactT <= 0 && w.cd <= 0 && w.reload < 0) {
-        if (w.ammo <= 0) {
-          w.reload = 0;
-        } else {
-          const spread = [4.2, 3, 2.1][diff] + d * 0.1 + (a.armHit ? 4 : 0);
-          this.chest(t, _c);
-          g.fire(a, _c, spread);
-          w.cd = [0.95, 0.65, 0.42][diff] + Math.random() * 0.3;
+        const arrived = this.goTo(a, dest.x, dest.z, 3.2, dt, a.coverLayer);
+        if (arrived || a.stateT > 4.5) {
+          this.setState(a, 'fight');
+          a.peekT = 0.5 + Math.random() * 0.9;
+          a.hidden = true;
         }
+        if (live) a.alertT = 5;
+        break;
       }
-      return;
+      case 'flee': {
+        this.hold(a, 0.1);
+        it.weapon = a.weapon;
+        it.weaponBlend = 1;
+        const exit = this.bestExit(a);
+        if (exit) {
+          if (this.goTo(a, exit.x, exit.z, 3.4, dt, 0)) this.setState(a, 'surrender');
+        } else this.setState(a, 'surrender');
+        if (a.stateT > 9) this.setState(a, 'fight');
+        break;
+      }
+      case 'surrender':
+        this.surrenderPose(a, dt);
+        break;
+      case 'stunned': {
+        this.stop(a, dt);
+        this.hold(a, 0.2);
+        it.tremble = 0.6;
+        it.hunch = 0.5;
+        if (a.stateT > 0.9 + Math.random() * 0.8) this.setState(a, live ? 'fight' : 'alert');
+        break;
+      }
+      default:
+        this.setState(a, 'patrol');
     }
-    // lost target
-    if (a.alertT > 0) {
-      if (a.coverPos) {
-        if (!inCover) this.goTo(a, a.coverPos.x, a.coverPos.z, 3, dt);
-        else {
-          this.stop(a, dt);
-          a.peekT -= dt;
-          if (a.peekT <= 0) {
-            a.hidden = !a.hidden;
-            a.peekT = a.hidden ? 1.5 + Math.random() * 1.5 : 1.0 + Math.random();
+    // slow morale recovery only far from the fight
+    if (!live && g.time - a.lastShotT > 6) a.morale = Math.min(a.morale + dt * 0.8, a.archetype === 'coward' ? 55 : 100);
+  }
+
+  private surrenderPose(a: Actor, dt: number) {
+    const it = a.intent;
+    it.pose = 'kneel';
+    it.hands = 'up';
+    it.tremble = 0.45 + Math.min(0.5, a.panic * 0.4);
+    this.stop(a, dt);
+  }
+
+  private setState(a: Actor, s: Actor['state']) {
+    if (a.state === s) return;
+    a.state = s;
+    a.stateT = 0;
+  }
+
+  /** vision + aim-pressure + hearing driven sensing */
+  private senseCrim(a: Actor, dt: number) {
+    const g = this.g;
+    let best: Actor | null = null;
+    let bd = 1e9;
+    const diff = g.difficulty;
+    const fovAdv = a.archetype === 'coward' ? -0.1 : a.archetype === 'tactician' ? -0.25 : 0.15;
+    for (const t of g.actors) {
+      if (!t.active || (t.faction !== 'kbr' && t.faction !== 'player')) continue;
+      const fov = a.target === t ? -1 : 0.25 + fovAdv;
+      const see = this.canSee(a, t, a.archetype === 'tactician' ? 33 : 28, fov);
+      if (!see) continue;
+      const d = Math.hypot(t.pos.x - a.pos.x, t.pos.z - a.pos.z);
+      if (d < bd) {
+        bd = d;
+        best = t;
+      }
+    }
+    if (best) {
+      if (a.target !== best) a.reactT = [0.85, 0.55, 0.32][diff] + Math.random() * 0.25;
+      a.target = best;
+      a.lastSeenT = g.time;
+      a.lastSeenPos.copy(best.pos);
+      a.alertT = 7;
+      if (a.state === 'patrol' || a.state === 'alert') this.setState(a, 'fight');
+    } else if (a.target && g.time - a.lastSeenT > 1.4) {
+      a.target = null;
+      if (a.state === 'fight') this.setState(a, 'alert');
+    }
+    // panic responses to being aimed at: only close range, and never the brave ones
+    if (!best) {
+      for (const t of g.actors) {
+        if (!t.active || (t.faction !== 'kbr' && t.faction !== 'player')) continue;
+        const d = Math.hypot(t.pos.x - a.pos.x, t.pos.z - a.pos.z);
+        if (d > 9 || !t.intent.weapon || t.intent.aimAmount < 0.65) continue;
+        const aim = t === g.player ? g.playerAimDir : t.intent.aimDir;
+        _d.set(a.pos.x - t.pos.x, 0, a.pos.z - t.pos.z).normalize();
+        const flat = Math.hypot(aim.x, aim.z) || 1;
+        if ((aim.x / flat) * _d.x + (aim.z / flat) * _d.z > 0.975) {
+          const fear = (a.archetype === 'coward' ? 4.5 : a.archetype === 'unstable' ? 1.4 : 0.55) * (1 + (2 - diff) * 0.5);
+          a.morale -= fear * dt * 4;
+          if (a.archetype === 'coward' && a.morale < 45 && a.state === 'patrol') {
+            this.setState(a, 'alert');
+            a.alertPos = t.pos.clone();
+            a.alertT = 4;
           }
-          a.crouchGoal = a.hidden ? 1 : 0.2;
         }
-        this.hold(a, 0.6);
-        return;
       }
-      const tgt = a.alertPos ?? a.lastSeenPos;
-      this.hold(a, 0.6);
-      if (this.goTo(a, tgt.x, tgt.z, 1.8, dt)) a.alertPos = null;
-      a.crouchGoal = 0;
-      return;
     }
+    a.morale = clamp(a.morale, 0, 100);
+  }
+
+  private patrol(a: Actor, dt: number) {
+    const g = this.g;
+    const it = a.intent;
     a.coverPos = null;
     a.hidden = false;
     a.crouchGoal = 0;
     this.hold(a, 0.12);
-    // patrol
     a.patrolT -= dt;
     if (a.patrolT > 0) {
       this.stop(a, dt);
+      this.scan(a, dt);
       return;
     }
-    if (!a.wp || Math.hypot(a.wp.x - a.pos.x, a.wp.z - a.pos.z) < 0.6) {
+    if (!a.wp || (a.wp.y !== a.layer * FLOOR_H && Math.hypot(a.wp.x - a.pos.x, a.wp.z - a.pos.z) < 1.0)) {
       if (a.wp) {
-        a.patrolT = 1.5 + Math.random() * 3;
+        a.patrolT = 1.4 + Math.random() * 3;
         a.wp = null;
         return;
       }
@@ -250,45 +567,218 @@ export class AI {
       if (!a.wp) a.patrolT = 2;
       return;
     }
-    if (this.goTo(a, a.wp.x, a.wp.z, 1.05, dt)) a.wp = null;
+    const sp = a.archetype === 'tactician' ? 1.25 : 1.0;
+    if (this.goTo(a, a.wp.x, a.wp.z, sp, dt, a.home?.layer ?? a.layer)) a.wp = null;
+    // occasional look over the shoulder
+    if (a.stepT > 2.6) {
+      a.stepT = 0;
+      a.yawGoal += (Math.random() - 0.5) * 1.6;
+    }
+    it.crouch = 0;
   }
 
-  private senseCrim(a: Actor) {
+  /** idle scanning: sweeps the yaw around a base angle */
+  private scan(a: Actor, dt: number) {
+    const base = Math.atan2(Math.sin(a.yaw), Math.cos(a.yaw));
+    // the sweep keeps its phase so a body that turns away does not re-centre
+    a.yawGoal = base + Math.sin(this.g.time * 0.6 + a.id) * 0.9 * clamp(dt * 60, 0, 1);
+  }
+
+  /**
+   * Core combat behaviour. Tries cover, peeks, suppressive bursts, flanking
+   * for the tactician, blind fire when pinned and covers reloads.
+   */
+  private engage(a: Actor, t: Actor, dt: number) {
     const g = this.g;
-    let best: Actor | null = null;
-    let bd = 1e9;
-    const diff = g.difficulty;
-    for (const t of g.actors) {
-      if (!t.active || (t.faction !== 'kbr' && t.faction !== 'player')) continue;
-      const fov = a.target === t ? -1 : 0.25;
-      if (!this.canSee(a, t, 30, fov)) continue;
-      const d = Math.hypot(t.pos.x - a.pos.x, t.pos.z - a.pos.z);
-      if (d < bd) {
-        bd = d;
-        best = t;
-      }
-      // pressure: a weapon aimed at me from close range
-      if (d < 10 && t.intent.weapon && t.intent.aimAmount > 0.6) {
-        const aim = t === g.player ? g.playerAimDir : t.intent.aimDir;
-        _d.set(a.pos.x - t.pos.x, 0, a.pos.z - t.pos.z).normalize();
-        const flat = Math.hypot(aim.x, aim.z) || 1;
-        if ((aim.x / flat) * _d.x + (aim.z / flat) * _d.z > 0.97) a.morale -= (3.2 + (2 - diff) * 1.6) * (1 - d / 14) * 1.2;
+    const w = a.weapon;
+    if (!t.active) {
+      this.setState(a, 'alert');
+      return;
+    }
+    const it = a.intent;
+    const d = Math.hypot(t.pos.x - a.pos.x, t.pos.z - a.pos.z);
+    const reactBonus = g.difficulty === 2 ? 0.85 : 1;
+    void it;
+    void reactBonus;
+    const inCover = !!a.coverPos && Math.hypot(a.coverPos.x - a.pos.x, a.coverPos.z - a.pos.z) < 0.75;
+    const canShoot = !!w && w.ammo > 0 && w.reload < 0 && w.cd <= 0;
+    const wounded = a.legHit > 0 || a.torsoHit > 0;
+    a.alertT = 6;
+    // acquire cover when hurt, outgunned or reloading
+    if ((!a.coverPos && d > 3.6 && Math.random() < dt * (wounded ? 3.2 : 1.6)) || (w && w.reload >= 0 && !inCover && Math.random() < dt * 2.5)) {
+      const c = this.findCover(a, t.pos3(_h));
+      if (c) {
+        a.coverPos = c;
+        a.coverLayer = a.layer;
+        if (!inCover) {
+          this.setState(a, 'reposition');
+          return;
+        }
       }
     }
-    if (best) {
-      if (a.target !== best) a.reactT = [0.9, 0.6, 0.35][diff] + Math.random() * 0.3;
-      a.target = best;
-      a.lastSeenT = g.time;
-      a.lastSeenPos.copy(best.pos);
-      if (a.alertT < 6) a.alertT = 6;
-    } else if (a.target && g.time - a.lastSeenT > 1.2) a.target = null;
+    if (a.coverPos && !inCover && (wounded || (w && w.reload >= 0) || a.archetype === 'tactician' || w?.ammo === 0)) {
+      this.setState(a, 'reposition');
+      return;
+    }
+    if (!inCover) {
+      this.stop(a, dt);
+      this.aimAt(a, t, a.armHit ? 0.1 : 0.02);
+      this.hold(a, 1);
+      // strafe a little so they are not statues
+      if (a.stepT > 1.1) {
+        a.stepT = 0;
+        const side = Math.random() < 0.5 ? 1 : -1;
+        _f.set(Math.cos(a.yaw) * side, 0, -Math.sin(a.yaw) * side);
+        if (!g.world.nav.isBlocked(a.pos.x + _f.x * 0.8, a.pos.z + _f.z * 0.8, a.layer)) g.moveActor(a, _f.clone().multiplyScalar(1.3), dt);
+      }
+      a.crouchGoal = d > 9 ? 0.45 : 0;
+      this.shoot(a, t, d, canShoot, dt);
+      return;
+    }
+    // behind cover: lean out to fire, duck to reload
+    this.stop(a, dt);
+    a.peekT -= dt;
+    if (a.peekT <= 0) {
+      a.hidden = !a.hidden;
+      const hold = a.hidden ? 0.7 + Math.random() * 1.1 : 1.2 + Math.random() * (a.archetype === 'fighter' ? 1.5 : 1.0);
+      a.peekT = hold;
+      if (!a.hidden && a.archetype === 'fighter') a.reactT = Math.min(a.reactT, 0.18);
+    }
+    a.crouchGoal = a.hidden ? 1 : 0.3;
+    if (!a.hidden) this.aimAt(a, t, 0.015);
+    else {
+      // blind fire over the top when heavily suppressed at close range
+      this.aimAt(a, t, 0.2);
+    }
+    this.hold(a, a.hidden ? 0.4 : 1);
+    // reload while hidden
+    if (w && w.ammo <= 0 && w.reload < 0) {
+      w.reload = 0;
+    }
+    if (!a.hidden) this.shoot(a, t, d, canShoot, dt);
+    else if (a.archetype === 'unstable' && w && w.ammo > 0 && w.cd <= 0 && Math.random() < dt * 0.7) {
+      // panic fire without looking
+      this.chest(t, _c);
+      g.fire(a, _c, 7.5 + d * 0.2);
+      w.cd = 0.9 + Math.random() * 0.5;
+    }
+    // tactician: leave cover after a burst to flank
+    if (a.archetype === 'tactician' && a.stateT > 3.2 && Math.random() < dt * 0.7) {
+      const f = this.findFlank(a, t);
+      if (f) {
+        a.coverPos = f;
+        this.setState(a, 'reposition');
+      }
+    }
+  }
+
+  private shoot(a: Actor, t: Actor, d: number, canShoot: boolean, dt: number) {
+    const g = this.g;
+    const w = a.weapon;
+    if (!w) return;
+    a.reactT -= dt;
+    if (!canShoot || a.reactT > 0) return;
+    if (w.ammo <= 0) {
+      w.reload = 0;
+      return;
+    }
+    const diff = g.difficulty;
+    const shockSpread = (a.shock > 0 ? 2.4 : 0) + (a.armHit ? 3.6 : 0) + (a.hidden ? 2 : 0);
+    const archSpread = a.archetype === 'unstable' ? 1.3 : a.archetype === 'coward' ? 1.6 : 0;
+    const spread = [3.8, 2.6, 1.7][diff] + d * 0.085 + shockSpread + archSpread;
+    this.chest(t, _c);
+    g.fire(a, _c, spread);
+    const base = [0.95, 0.66, 0.44][diff];
+    const burst = a.archetype === 'fighter' && d < 12 ? 0.72 : 1;
+    w.cd = base * burst + Math.random() * 0.28;
+    // suppression: a fighter keeps the muzzle busy, others pause
+    if (a.archetype === 'fighter' && Math.random() < 0.35) w.cd *= 0.6;
+  }
+
+  private flankTry(a: Actor, dt: number): boolean {
+    const t = a.target;
+    if (!t || a.archetype === 'coward') return false;
+    if (a.stateT < 0.1) return false;
+    const f = this.findFlank(a, t);
+    if (!f) return false;
+    a.coverPos = f;
+    a.coverLayer = a.layer;
+    if (this.goTo(a, f.x, f.z, 3.0, dt, a.layer)) {
+      a.coverPos = null;
+      return false;
+    }
+    return true;
+  }
+
+  private bestExit(a: Actor) {
+    const w = this.g.world;
+    let best: THREE.Vector3 | null = null;
+    let bd = 1e9;
+    for (const e of w.entrances) {
+      if (e.layer !== a.layer) continue;
+      const d = Math.hypot(e.out.x - a.pos.x, e.out.z - a.pos.z);
+      if (d < bd) {
+        bd = d;
+        best = e.out.clone();
+      }
+    }
+    return best;
+  }
+
+  /**
+   * The false surrender: the criminal kneels, waits until the hands are not
+   * covered, then draws the backup pistol and opens fire point-blank.
+   * If the player or an agent reaches him first (cuff) the trick dies with
+   * him; if nobody comes within the window he simply keeps surrendering.
+   */
+  private falseSurrender(a: Actor, dt: number) {
+    const it = a.intent;
+    a.falseT += dt;
+    const p = this.g.player;
+    const handsCovered = this.g.actors.some((o) => o !== a && o.faction === 'kbr' && o.active && Math.hypot(o.pos.x - a.pos.x, o.pos.z - a.pos.z) < 2.6);
+    if (a.stateT < 0.9) {
+      it.pose = 'kneel';
+      it.hands = 'up';
+      it.tremble = 0.7;
+      this.stop(a, dt);
+      return;
+    }
+    // the trick is revealed
+    it.pose = 'stand';
+    it.hands = 'weapon';
+    if (!a.falseArmed) {
+      a.falseArmed = true;
+      a.surrendered = false;
+      a.state = 'fight';
+      a.stateT = 0;
+      a.weapon = a.sidearm;
+      a.sidearm = null;
+      a.morale = Math.max(a.morale, 40);
+      const tg = p.active ? p : a.target;
+      if (tg) {
+        a.target = tg;
+        a.lastSeenT = this.g.time;
+      }
+      this.g.say(a.name, 'Сюрприз!');
+      if (a.weapon) {
+        a.weapon.cd = 0;
+        if (tg) {
+          this.aimAt(a, tg, 0.04);
+          this.chest(tg, _c);
+          this.g.fire(a, _c, 2.6);
+          this.g.say(a.name, 'Я не сдаюсь!');
+        }
+      }
+      return;
+    }
+    // already betrayed: normal combat takes over on the next tick
+    if (handsCovered) a.reactT = Math.max(a.reactT, 0.3);
   }
 
   // ---------- hostages ----------
   private hostage(a: Actor, dt: number) {
     const g = this.g;
     const it = a.intent;
-    if (a.downed) return;
     if (a.cuffed) {
       it.hands = 'behind';
       it.pose = 'stand';
@@ -300,7 +790,7 @@ export class AI {
       }
       const ev = g.world.evac;
       if (Math.hypot(ev.x - a.pos.x, ev.z - a.pos.z) < 6.5) a.safe = true;
-      else this.goTo(a, ev.x, ev.z, 1.4, dt);
+      else this.goTo(a, ev.x, ev.z, 1.4, dt, 0);
       return;
     }
     it.pose = 'kneel';
@@ -308,6 +798,11 @@ export class AI {
     it.hunch = 0.9;
     it.tremble = 0.5 + Math.min(1, a.panic) * 0.8;
     this.stop(a, dt);
+    // a hostage near a gun goes for the exit once the room is clear
+    if (a.home && a.home.cleared && !a.cuffed) {
+      const ev = g.world.evac;
+      if (this.goTo(a, ev.x, ev.z, 1.6, dt, 0)) a.safe = true;
+    }
   }
 
   // ---------- coordinator ----------
@@ -322,6 +817,56 @@ export class AI {
       this.faceTo(a, p.pos.x, p.pos.z);
       it.lookDir = _d.set(p.pos.x - a.pos.x, 1.6 - 1.7, p.pos.z - a.pos.z).normalize().clone();
     } else it.lookDir = null;
+  }
+
+  // ---------- downed (crawling) ----------
+  private downed(a: Actor, dt: number) {
+    const it = a.intent;
+    it.pose = 'sit';
+    it.crouch = 0;
+    a.crouch = 0;
+    this.stop(a, dt);
+    // a downed criminal with a working arm keeps firing
+    if (a.faction === 'crim' && !a.surrendered && a.weapon && !a.cuffed) {
+      const w = a.weapon;
+      w.cd = Math.max(0, w.cd - dt);
+      a.senseT -= dt;
+      if (a.senseT <= 0) {
+        a.senseT = 0.3;
+        let best: Actor | null = null;
+        let bd = 1e9;
+        for (const t of this.g.actors) {
+          if (!t.active || (t.faction !== 'kbr' && t.faction !== 'player')) continue;
+          const d = Math.hypot(t.pos.x - a.pos.x, t.pos.z - a.pos.z);
+          if (d < 20 && d < bd && this.g.los(_e.set(a.pos.x, a.groundY + 0.35, a.pos.z), this.chest(t, _c))) {
+            bd = d;
+            best = t;
+          }
+        }
+        a.target = best;
+      }
+      const t = a.target;
+      if (t && t.active) {
+        this.aimAt(a, t, 0.05);
+        it.hands = 'weapon';
+        it.weapon = w;
+        it.weaponBlend = 1;
+        it.aimAmount = 0.85;
+        if (w.cd <= 0 && w.ammo > 0) {
+          this.chest(t, _c);
+          this.g.fire(a, _c, 5.5);
+          w.cd = 0.8 + Math.random() * 0.6;
+        } else if (w.ammo <= 0 && w.reload < 0) w.reload = 0;
+      } else {
+        it.hands = 'head';
+        it.tremble = 0.9;
+      }
+      if (a.crawlT < 6 && !t && Math.random() < dt * 0.6) {
+        a.crawlT += dt;
+        _f.set(Math.sin(a.yaw), 0, Math.cos(a.yaw));
+        this.g.moveActor(a, _f.clone().multiplyScalar(0.35), dt);
+      }
+    }
   }
 
   // ---------- KBR agents ----------
@@ -341,6 +886,31 @@ export class AI {
     return best;
   }
 
+  private kbrSense(a: Actor) {
+    const g = this.g;
+    let best: Actor | null = null;
+    let bd = 1e9;
+    for (const t of g.actors) {
+      if (t.faction !== 'crim' || !t.active || t.surrendered || t.downed || !t.weapon) continue;
+      if (!this.canSee(a, t, 32, a.target === t ? -1 : 0.2)) continue;
+      const d = Math.hypot(t.pos.x - a.pos.x, t.pos.z - a.pos.z);
+      if (d < bd) {
+        bd = d;
+        best = t;
+      }
+    }
+    if (best) {
+      if (a.target !== best) a.reactT = 0.25 + Math.random() * 0.3;
+      a.target = best;
+      a.lastSeenT = g.time;
+    } else if (a.target && g.time - a.lastSeenT > 0.8) a.target = null;
+  }
+
+  /**
+   * Squad AI. Keeps the old order pipeline but adds floor awareness: every
+   * movement goal carries a target layer, agents clear floors, stack at stair
+   * mouths, hold sectors and spread out from a breach point.
+   */
   private kbr(a: Actor, dt: number) {
     const g = this.g;
     const it = a.intent;
@@ -354,36 +924,36 @@ export class AI {
         a.reloadWait = 0;
       }
     }
-    // sense armed criminals
     a.senseT -= dt;
     if (a.senseT <= 0) {
-      a.senseT = 0.15 + Math.random() * 0.1;
-      let best: Actor | null = null;
-      let bd = 1e9;
-      for (const t of g.actors) {
-        if (t.faction !== 'crim' || !t.active || t.surrendered || t.downed || !t.weapon) continue;
-        if (!this.canSee(a, t, 32, a.target === t ? -1 : 0.2)) continue;
-        const d = Math.hypot(t.pos.x - a.pos.x, t.pos.z - a.pos.z);
-        if (d < bd) {
-          bd = d;
-          best = t;
-        }
-      }
-      if (best) {
-        if (a.target !== best) a.reactT = 0.25 + Math.random() * 0.25;
-        a.target = best;
-        a.lastSeenT = g.time;
-      } else if (a.target && g.time - a.lastSeenT > 0.8) a.target = null;
+      a.senseT = 0.14 + Math.random() * 0.1;
+      this.kbrSense(a);
     }
     const t = a.target;
     if (t && t.active && !t.surrendered && !t.downed && t.weapon && g.time - a.lastSeenT < 0.5) {
-      // combat
+      const d = Math.hypot(t.pos.x - a.pos.x, t.pos.z - a.pos.z);
+      // duck behind cover instead of standing in the open when hurt or reloading
+      const hurt = a.torsoHit + a.armHit > 0 || w.ammo <= 0;
+      const inCover = !!a.coverPos && Math.hypot(a.coverPos.x - a.pos.x, a.coverPos.z - a.pos.z) < 0.8;
+      if (!inCover && hurt && Math.random() < dt * 1.2) {
+        const c = this.findCover(a, t.pos3(_h));
+        if (c) {
+          a.coverPos = c;
+          a.coverLayer = a.layer;
+        }
+      }
+      if (a.coverPos && !inCover && hurt) {
+        this.hold(a, 0.5);
+        if (this.goTo(a, a.coverPos.x, a.coverPos.z, 3.1, dt, a.coverLayer)) a.peekT = 0.6;
+        return;
+      }
       this.stop(a, dt);
       this.aimAt(a, t, 0.01);
       this.hold(a, 1);
-      const d = Math.hypot(t.pos.x - a.pos.x, t.pos.z - a.pos.z);
       a.crouchGoal = d > 7 ? 0.55 : 0;
       a.reactT -= dt;
+      // spread out: keep distance from teammates so nobody clogs the doorway
+      this.separate(a, dt);
       const hostile = g.time - t.lastShotT < 3.5;
       if (!hostile && !a.warned.has(t.id)) {
         a.warned.add(t.id);
@@ -402,8 +972,9 @@ export class AI {
       return;
     }
     a.crouchGoal = 0;
+    a.coverPos = null;
     // auto-detain nearby surrendered suspects / hostages
-    if (a.cuffTarget || (o.type !== 'hold' && o.type !== 'move')) {
+    if (a.cuffTarget || (o.type !== 'hold' && o.type !== 'move' && o.type !== 'guard' && o.type !== 'stack')) {
       const tgt = a.cuffTarget && a.cuffTarget.alive && !a.cuffTarget.cuffed ? a.cuffTarget : this.findCuffable(a, o.type === 'detain' ? 80 : 4.5, o.type === 'detain');
       if (tgt && o.type !== 'clear') {
         a.cuffTarget = tgt;
@@ -411,14 +982,14 @@ export class AI {
         this.hold(a, 0.1);
         if (d > 1.05) {
           a.cuffT = 0;
-          this.goTo(a, tgt.pos.x, tgt.pos.z, 2.4, dt);
+          this.goTo(a, tgt.pos.x, tgt.pos.z, 2.4, dt, tgt.layer);
           return;
         }
         this.stop(a, dt);
         this.faceTo(a, tgt.pos.x, tgt.pos.z);
         it.hands = 'cuff';
         it.weapon = null;
-        it.cuffTarget = _c.set(tgt.pos.x, 0.85, tgt.pos.z).clone();
+        it.cuffTarget = _c.set(tgt.pos.x, tgt.groundY + 0.85, tgt.pos.z).clone();
         a.cuffT += dt;
         if (a.cuffT > 2.2) {
           a.cuffT = 0;
@@ -442,8 +1013,15 @@ export class AI {
         const sx = p.pos.x - fx * back + fz * side;
         const sz = p.pos.z - fz * back - fx * side;
         const d = Math.hypot(sx - a.pos.x, sz - a.pos.z);
+        if (p.stairCore >= 0) {
+          // do not pile on the stairs while the commander is climbing
+          this.stop(a, dt);
+          a.yawGoal = Math.atan2(p.pos.x - a.pos.x, p.pos.z - a.pos.z);
+          this.hold(a, 0.2);
+          return;
+        }
         if (d > 0.9) {
-          this.goTo(a, sx, sz, clamp(1.4 + d * 0.9, 1.4, 3.4), dt);
+          this.goTo(a, sx, sz, clamp(1.4 + d * 0.9, 1.4, 3.4), dt, p.layer);
           this.hold(a, 0.1);
         } else {
           this.stop(a, dt);
@@ -455,7 +1033,7 @@ export class AI {
       }
       case 'hold': {
         const d = Math.hypot(o.holdPos.x - a.pos.x, o.holdPos.z - a.pos.z);
-        if (d > 0.6) this.goTo(a, o.holdPos.x, o.holdPos.z, 2.6, dt);
+        if (d > 0.6 || a.layer !== o.layer) this.goTo(a, o.holdPos.x, o.holdPos.z, 2.6, dt, o.layer);
         else {
           this.stop(a, dt);
           a.yawGoal = o.holdYaw + Math.sin(g.time * 0.5 + a.id) * 0.35;
@@ -472,37 +1050,166 @@ export class AI {
         const px = e.out.x + perp.x * off + e.dir.x * row;
         const pz = e.out.z + perp.z * off + e.dir.z * row;
         this.hold(a, 0.2);
-        if (this.goTo(a, px, pz, 3, dt)) {
+        if (this.goTo(a, px, pz, 3, dt, 0)) {
           o.type = 'hold';
           o.holdPos.set(px, 0, pz);
           o.holdYaw = Math.atan2(-e.dir.x, -e.dir.z);
+          o.layer = 0;
           g.say(a.name, `На позиции, вход ${e.id}.`);
         }
         break;
       }
       case 'clear': {
         const r = o.room!;
-        const wps = [r.doorOut, r.doorIn, ...r.sweep];
+        const wps: THREE.Vector3[] = [r.doorOut, r.doorIn, ...r.sweep];
         const wp = wps[Math.min(o.wpI, wps.length - 1)];
         this.hold(a, 0.75);
         if (r.type !== 'corridor' && o.wpI >= 1) a.crouchGoal = 0;
-        if (this.goTo(a, wp.x, wp.z, 2.0, dt)) {
+        // fan out from the door: each slot sweeps a different corner
+        const slotShift = a.slot * 0.55;
+        const tx = wp.x + (a.slot % 2 ? slotShift : -slotShift) * 0.5;
+        const tz = wp.z + (a.slot % 3 === 0 ? slotShift : 0) * 0.5;
+        const arrived = this.goTo(a, tx, tz, 2.0, dt, r.layer);
+        const dx = wp.x - a.pos.x;
+        const dz = wp.z - a.pos.z;
+        const l = Math.hypot(dx, dz) || 1;
+        it.aimDir.set(dx / l, -0.03, dz / l);
+        if (arrived || (Math.hypot(tx - a.pos.x, tz - a.pos.z) < 0.7 && a.stateT > 0.4)) {
+          a.stateT = 0;
           o.wpI++;
           if (o.wpI >= wps.length) {
             r.cleared = true;
             o.type = 'hold';
             o.holdPos.copy(r.doorIn);
             o.holdYaw = a.yawGoal;
-            g.say(a.name, 'Комната чисто.');
+            o.layer = r.layer;
+            const agents = g.actors.filter((x) => x.faction === 'kbr' && x.order.type === 'clear' && x.order.room === r);
+            if (agents.length <= 1 || agents.every((x) => x.done)) g.say(a.name, 'Помещение чисто.');
           }
         }
-        const dx = wp.x - a.pos.x;
-        const dz = wp.z - a.pos.z;
-        const l = Math.hypot(dx, dz) || 1;
-        it.aimDir.set(dx / l, -0.03, dz / l);
         break;
       }
+      case 'floor': {
+        // sweep every room on the target floor in a serpentine
+        const rooms = g.world.roomsOn(o.layer).filter((r) => !r.cleared);
+        if (!rooms.length) {
+          g.say(a.name, `Этаж ${o.layer + 1} чист.`);
+          o.type = 'hold';
+          o.holdPos.copy(a.pos);
+          o.layer = a.layer;
+          break;
+        }
+        const r = rooms[Math.min(o.wpI % rooms.length, rooms.length - 1)];
+        const rp = r.center;
+        this.hold(a, 0.7);
+        if (Math.hypot(rp.x - a.pos.x, rp.z - a.pos.z) < 1.2) {
+          r.cleared = true;
+          o.wpI++;
+          a.stateT = 0;
+        } else {
+          const mid = g.world.corridorOn(o.layer);
+          const via = a.layer !== o.layer && mid ? mid.center : null;
+          if (via) this.goTo(a, via.x, via.z, 2.4, dt, o.layer);
+          else this.goTo(a, rp.x, rp.z, 2.2, dt, o.layer);
+        }
+        it.aimDir.set(Math.sin(a.yaw), -0.02, Math.cos(a.yaw));
+        break;
+      }
+      case 'up': {
+        // climb to the next floor, then fall through to a floor sweep
+        const core = o.stair >= 0 ? g.world.nav.stairs[o.stair] : g.world.stairUp(a.layer);
+        if (!core || a.layer >= o.layer) {
+          o.type = 'floor';
+          o.wpI = 0;
+          break;
+        }
+        this.hold(a, 0.4);
+        // queue at the foot of the stairs so the squad goes up one by one
+        const foot = g.world.stairFoot(core);
+        const qslot = _f.set((a.slot % 2) * 0.9 - 0.45, 0, Math.floor(a.slot / 2) * 0.95);
+        const fx = foot.x + (core.entry.z > foot.z ? 0 : 0) + qslot.x;
+        const fz = foot.z + (core.entry.z < core.entry.x ? qslot.z : 0);
+        if (a.layer < core.from) {
+          this.goTo(a, fx, fz, 2.6, dt, core.from);
+        } else if (Math.hypot(foot.x - a.pos.x, foot.z - a.pos.z) > 0.9) {
+          this.goTo(a, foot.x, foot.z, 2.6, dt, core.from);
+        } else {
+          this.goTo(a, core.exit.x, core.exit.z, 2.0, dt, core.to);
+        }
+        it.aimDir.set(Math.sin(a.yaw), -0.02, Math.cos(a.yaw));
+        break;
+      }
+      case 'guard': {
+        const core = o.stair >= 0 ? g.world.nav.stairs[o.stair] : g.world.stairUp(a.layer);
+        if (!core) {
+          o.type = 'hold';
+          o.holdPos.copy(a.pos);
+          o.layer = a.layer;
+          break;
+        }
+        const foot = g.world.stairFoot(core);
+        const gx = foot.x + Math.cos(a.slot * 2.1) * 1.0;
+        const gz = foot.z + Math.sin(a.slot * 2.1) * 1.0;
+        this.hold(a, 0.55);
+        if (Math.hypot(gx - a.pos.x, gz - a.pos.z) > 0.7 || a.layer !== core.from) this.goTo(a, gx, gz, 2.6, dt, core.from);
+        else {
+          this.stop(a, dt);
+          a.yawGoal = Math.atan2(core.entry.x - a.pos.x, core.entry.z - a.pos.z);
+        }
+        it.aimDir.set(Math.sin(a.yawGoal), -0.02, Math.cos(a.yawGoal));
+        break;
+      }
+      case 'stack': {
+        // stack on the player's door, ready to breach
+        const p = g.player;
+        const e = o.ent ?? g.world.entrances[0];
+        const door = e ? e.inn : p.pos;
+        const ang = (a.slot / Math.max(1, g.actors.filter((x) => x.faction === 'kbr').length)) * Math.PI * 2;
+        const px = door.x + Math.cos(ang) * 0.85;
+        const pz = door.z + Math.sin(ang) * 0.85;
+        this.hold(a, 0.7);
+        if (Math.hypot(px - a.pos.x, pz - a.pos.z) > 0.6) this.goTo(a, px, pz, 2.8, dt, 0);
+        else {
+          this.stop(a, dt);
+          a.yawGoal = Math.atan2(-e.dir.x, -e.dir.z);
+        }
+        it.aimDir.set(Math.sin(a.yawGoal), -0.02, Math.cos(a.yawGoal));
+        break;
+      }
+      case 'breach': {
+        const r = o.room!;
+        const e = o.ent;
+        const door = e ? e.inn : r.doorIn;
+        this.hold(a, 0.8);
+        if (Math.hypot(door.x - a.pos.x, door.z - a.pos.z) > 0.9) {
+          this.goTo(a, door.x, door.z, 3.0, dt, r.layer);
+        } else if (a.stateT > 0.5) {
+          // burst in along the sweep
+          o.type = 'clear';
+          o.room = r;
+          o.wpI = 0;
+          a.stateT = 0;
+        }
+        it.aimDir.set(Math.sin(a.yaw), -0.02, Math.cos(a.yaw));
+        break;
+      }
+      default:
+        o.type = 'follow';
     }
     void angDiff;
+  }
+
+  /** keep KBR agents from overlapping: soft sideways nudge */
+  private separate(a: Actor, dt: number) {
+    for (const o of this.g.actors) {
+      if (o === a || o.faction !== 'kbr' || !o.active) continue;
+      const dx = a.pos.x - o.pos.x;
+      const dz = a.pos.z - o.pos.z;
+      const d = Math.hypot(dx, dz);
+      if (d > 1.1 || d < 1e-4) continue;
+      if (o.layer !== a.layer) continue;
+      _f.set(dx / d, 0, dz / d).multiplyScalar((1.1 - d) * 0.5);
+      this.g.moveActor(a, _f, dt * 0.4);
+    }
   }
 }
